@@ -66,7 +66,7 @@ enum MusicImporter {
             outcome.messages.append("No songs were added.")
             return outcome
         }
-        let result = NativeMusicImport.import(tracks: tracks, profile: profile, osVersion: osVersion)
+        let result = NativeMusicImport.run(tracks: tracks, profile: profile, osVersion: osVersion)
         outcome.added = result.added
         outcome.report = result.report
         outcome.fatal = result.fatal
@@ -182,7 +182,7 @@ private enum NativeMusicImport {
         var fatal: String?
     }
 
-    static func import(tracks: [PreparedTrack], profile: String, osVersion: String) -> Result {
+    static func run(tracks: [PreparedTrack], profile: String, osVersion: String) -> Result {
         var root = [CChar](repeating: 0, count: 1024)
         var overlay = [CChar](repeating: 0, count: 1024)
         var erase = false
