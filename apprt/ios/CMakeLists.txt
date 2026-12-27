@@ -100,6 +100,13 @@ add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_ser
     "${APP_ASSETS}" ${IPSW_SOURCES} ${PKG_RESOURCES})
 set_source_files_properties(${UI_BOOT_IMAGE} ${UI_PHONE_MODEL} "${APP_ASSETS}" ${PKG_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 target_include_directories(Purplish PRIVATE "${IPSW_DIR}")
+# The foldable hinge API (UIHingeInteraction) is in the iOS 27.1 SDK. Older Xcode builds the app without that block.
+execute_process(COMMAND xcrun --sdk iphoneos --show-sdk-version
+                OUTPUT_VARIABLE PURPLISH_IOS_SDK_VERSION
+                OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if (PURPLISH_IOS_SDK_VERSION AND PURPLISH_IOS_SDK_VERSION VERSION_GREATER_EQUAL 27.1)
+    target_compile_options(Purplish PRIVATE "$<$<COMPILE_LANGUAGE:Swift>:-DPURPLISH_SDK_IOS27>")
+endif()
 target_link_libraries(Purplish PRIVATE
     "${EMU_BUILD}/libios-user.a"
     "${EMU_BUILD}/dynarmic/src/dynarmic/libdynarmic.a"

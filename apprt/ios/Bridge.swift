@@ -118,6 +118,7 @@ final class PortraitHostingController: UIHostingController<AnyView> {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+#if PURPLISH_SDK_IOS27
         if #available(iOS 27.1, *) {
             view.addInteraction(UIHingeInteraction { [weak self] _, update in
                 guard let self, let hinge = update.hinge else { return }
@@ -131,6 +132,7 @@ final class PortraitHostingController: UIHostingController<AnyView> {
                 self.view.setNeedsLayout()
             })
         }
+#endif
     }
     private func setPinned(_ on: Bool) {
         guard on != pinned else { return }
