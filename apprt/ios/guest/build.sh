@@ -31,7 +31,7 @@ xcrun -sdk iphoneos clang -target armv6-apple-ios3.0 -isysroot /dev/null -mno-th
 python3 "$here/armv6fix.py" obj "$o6/jbme.o"
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -dynamiclib \
   -install_name /usr/lib/purplish/jbme.dylib "$o6/jbme.o" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup \
-  -o "$out/jbme.armv6.dylib" 2>/dev/null
+  -o "$out/jbme.armv6.dylib"
 python3 "$here/armv6fix.py" bin "$out/jbme.armv6.dylib"
 # cydiaui.dylib: Cydia's pre-iOS 7 install button and 1x logo on iOS 3-6 (see cydiaui.c). Fat armv6 + armv7: iOS 3.1.x
 # armv6 boards and armv7 devices share one file.
