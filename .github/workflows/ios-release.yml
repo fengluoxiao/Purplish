@@ -1,0 +1,61 @@
+name: Build iOS packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Purplish IPA, TIPA and DEB
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      IPHONE_BUILD: ${{ runner.temp }}/ios-purplish-build-iphone
+      IOS16_BUILD: ${{ runner.temp }}/ios-purplish-build-ios16
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install build tools
+        run: brew install cmake ninja boost glib ldid
+
+      - name: Read version
+        id: version
+        run: echo "value=$(plutil -extract CFBundleShortVersionString raw apprt/ios/Info.plist)" >> "$GITHUB_OUTPUT"
+
+      - name: Build packages
+        run: zsh apprt/ios/release.sh "$RUNNER_TEMP/release"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Purplish-${{ steps.version.outputs.value }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/ios-purplish-build-iphone/app-ipa/xcodebuild.log
+            ${{ runner.temp }}/ios-purplish-build-ios16/app-tipa/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

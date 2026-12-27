@@ -299,6 +299,12 @@ struct DeviceOptionsSection: View {
     @State private var infoSafe = false
     @State private var infoPrecompile = false
     @State private var infoFinger = false
+    @State private var musicPicker = false
+    @State private var musicImporting = false
+    @State private var musicOutcome: MusicImportOutcome?
+    @State private var musicBlocked = false
+    @State private var musicBlockedText = ""
+    @State private var musicUnsupported = false
 
     private var up: Bool { m.phase == .booting || m.phase == .running }
     private var wipeBusy: Bool { m.phase == .installing || m.phase == .priming || m.phase == .needRootfs }
@@ -318,6 +324,25 @@ struct DeviceOptionsSection: View {
         case .done where m.safeModeQueued:
             return up ? "Restarting iOS in Safe Mode…" : "SpringBoard starts without tweaks the next time iOS \(m.osVersion) starts."
         default: return nil
+        }
+    }
+
+    /// Import Music is only safe while iOS is off: the native importer swaps MediaLibrary.sqlitedb, which the Music
+    /// app and medialibraryd keep open while they run. Starting or building iOS asks to wait instead.
+    private func startMusicImport() {
+        if let major = Int(m.osVersion.split(separator: ".").first ?? ""), major < 5 {
+            musicUnsupported = true
+            return
+        }
+        switch m.phase {
+        case .off, .ready:
+            musicPicker = true
+        case .running, .booting:
+            musicBlockedText = "Turn off \(m.deviceName) first: its music library can only be changed while iOS is off. After it shuts down, tap Import Music again."
+            musicBlocked = true
+        default:
+            musicBlockedText = "Wait until iOS has finished starting or restoring, turn it off, then import music."
+            musicBlocked = true
         }
     }
 
@@ -361,6 +386,16 @@ struct DeviceOptionsSection: View {
                     Label("Files", systemImage: "folder")
                 }
                 .disabled(wipeBusy)
+            }
+            if m.device.hasOS, m.backend.guestFiles(m.profile) != nil {
+                Button { startMusicImport() } label: {
+                    HStack {
+                        Label("Import Music…", systemImage: "music.note.list")
+                        Spacer()
+                        if musicImporting { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(wipeBusy || musicImporting)
             }
             if m.precompileAvailable {
                 Toggle(isOn: $m.precompile) {
@@ -457,6 +492,52 @@ struct DeviceOptionsSection: View {
         } message: {
             Text("Purplish downloads \(jbInstaller ? "AppTapp Installer (137 KB)" : "Cydia (8 MB)") and installs it in iOS \(m.osVersion)." + (up ? " iOS restarts to finish." : ""))
         }
+        .fileImporter(isPresented: $musicPicker, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                // The device can be started from the menu on the Mac while the picker is open: check again.
+                guard m.phase == .off || m.phase == .ready else {
+                    musicBlockedText = "Turn off \(m.deviceName) first: its music library can only be changed while iOS is off."
+                    musicBlocked = true
+                    return
+                }
+                musicImporting = true
+                m.backend.importMusic(urls: urls, profile: m.profile, osVersion: m.osVersion) { outcome in
+                    musicImporting = false
+                    musicOutcome = outcome
+                }
+            case .failure(let error):
+                var outcome = MusicImportOutcome()
+                outcome.fatal = "Could not pick the files: \(error.localizedDescription)"
+                musicOutcome = outcome
+            }
+        }
+        .alert("Turn Off iOS to Import Music", isPresented: $musicBlocked) {
+            if m.phase == .running || m.phase == .booting {
+                Button("Shut Down", role: .destructive) {
+                    if !m.backend.shutDown(force: false) { _ = m.backend.shutDown(force: true) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            Text(musicBlockedText)
+        }
+        .alert("Import Music", isPresented: Binding(get: { musicOutcome != nil }, set: { if !$0 { musicOutcome = nil } })) {
+            if let outcome = musicOutcome, outcome.added > 0, m.phase == .off || m.phase == .ready {
+                Button("Start iOS") { musicOutcome = nil; m.start() }
+            }
+            Button("OK", role: .cancel) { musicOutcome = nil }
+        } message: {
+            Text(musicOutcome?.text ?? "")
+        }
+        .alert("Import Music", isPresented: $musicUnsupported) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Importing music into the built-in player on iOS \(m.osVersion) is not supported yet: iOS 1-4 keep their library in iTunesDB.")
+        }
     }
 }
 
@@ -488,6 +569,14 @@ extension DeviceOptionsSection {
             } label: {
                 Text("Files")
                 Text("Add, move and delete files in iOS \(m.osVersion), in a window of their own.")
+            }
+        }
+        if m.device.hasOS, m.backend.guestFiles(m.profile) != nil {
+            LabeledContent {
+                Button(musicImporting ? "Importing…" : "Import…") { startMusicImport() }.disabled(wipeBusy || musicImporting)
+            } label: {
+                Text("Import Music")
+                Text("Adds MP3 and M4A files to the built-in Music / iTunes app of iOS 5 and later. Other audio formats are converted to M4A. Turn iOS off first.")
             }
         }
         if m.precompileAvailable {

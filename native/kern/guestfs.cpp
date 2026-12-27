@@ -439,3 +439,43 @@ extern "C" int purplish_fs_read(const char* root, const char* overlay, const cha
         return 0;
     });
 }
+
+extern "C" int purplish_fs_write(const char* root, const char* overlay, const char* path, const void* data, size_t len) {
+    if (!path || (!data && len)) return EINVAL;
+    // Stage the bytes as a host file, then import it through the same overlay rules as every other file write.
+    const char* tmp = getenv("TMPDIR");
+    std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/purplish-fs-XXXXXX";
+    std::vector<char> name(tmpl.begin(), tmpl.end());
+    name.push_back(0);
+    int fd = mkstemp(name.data());
+    if (fd < 0) return errno;
+    int err = 0;
+    const char* p = (const char*)data;
+    for (size_t done = 0; done < len;) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0) { if (errno == EINTR) continue; err = errno; break; }
+        if (n == 0) { err = ENOSPC; break; }
+        done += (size_t)n;
+    }
+    if (close(fd) != 0 && !err) err = errno;
+    if (!err) {
+        err = with_vfs(root, overlay, [&](const Vfs& v) {
+            std::string g, h = v.resolve(path, "/", false, &g);
+            if (g == "/") return EPERM;
+            struct stat st;
+            if (lstat(h.c_str(), &st) == 0) {
+                if (S_ISDIR(st.st_mode)) return EISDIR;
+                if (int e = do_remove(v, path)) return e;
+            } else if (errno != ENOENT) {
+                return errno;
+            }
+            std::string parent = parent_of(g);
+            if (stat(v.resolve(parent, "/", true).c_str(), &st) != 0) return errno;
+            if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+            if (int e = import_tree(v, name.data(), g, owner_in(v, parent))) { do_remove(v, g); return e; }
+            return 0;
+        });
+    }
+    unlink(name.data());
+    return err;
+}

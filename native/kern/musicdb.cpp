@@ -1,0 +1,527 @@
+#include "kern/musicdb.h"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace kern { namespace musicdb {
+namespace {
+
+struct Value {
+    enum Kind { Int, Real, Text, Blob } kind = Int;
+    long long i = 0;
+    double r = 0;
+    std::string s;
+    static Value integer(long long v) { Value x; x.kind = Int; x.i = v; return x; }
+    static Value real(double v) { Value x; x.kind = Real; x.r = v; return x; }
+    static Value text(std::string v) { Value x; x.kind = Text; x.s = std::move(v); return x; }
+    static Value blob(std::string v) { Value x; x.kind = Blob; x.s = std::move(v); return x; }
+};
+
+struct Column {
+    std::string name, type;
+    bool notnull = false, has_default = false, pk = false;
+};
+
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+std::string quote(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+std::vector<Column> columns(sqlite3* db, const std::string& table) {
+    std::vector<Column> out;
+    std::string sql = "PRAGMA table_info(" + quote(table) + ")";
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        Column c;
+        const unsigned char* n = sqlite3_column_text(st, 1);
+        const unsigned char* t = sqlite3_column_text(st, 2);
+        c.name = n ? (const char*)n : "";
+        c.type = t ? (const char*)t : "";
+        c.notnull = sqlite3_column_int(st, 3) != 0;
+        c.has_default = sqlite3_column_type(st, 4) != SQLITE_NULL;
+        c.pk = sqlite3_column_int(st, 5) != 0;
+        out.push_back(c);
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+bool has_column(const std::vector<Column>& cols, const char* name) {
+    for (const Column& c : cols)
+        if (c.name == name) return true;
+    return false;
+}
+
+bool table_exists(sqlite3* db, const std::string& table) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?1", -1, &st, nullptr) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(st, 1, table.c_str(), -1, SQLITE_TRANSIENT);
+    bool found = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    return found;
+}
+
+// Inserts one row, filling the columns this importer knows and letting every other nullable/defaulted column take
+// its default. Unknown NOT NULL columns without a default get the type's empty value, so a newer iOS schema with
+// extra columns still accepts the row.
+bool insert_row(sqlite3* db, const std::string& table, const std::vector<Column>& cols,
+                const std::map<std::string, Value>& known, std::string& error) {
+    std::vector<std::pair<Column, Value>> use;
+    for (const Column& c : cols) {
+        auto it = known.find(c.name);
+        if (it != known.end()) {
+            use.push_back({c, it->second});
+            continue;
+        }
+        if (c.pk && c.type.find("INT") != std::string::npos) continue;   // INTEGER PRIMARY KEY assigns itself
+        if (!c.notnull || c.has_default) continue;
+        std::string t = c.type;
+        for (char& ch : t) ch = (char)std::toupper((unsigned char)ch);
+        Value v;
+        if (t.find("INT") != std::string::npos || t.find("REAL") != std::string::npos ||
+            t.find("FLOA") != std::string::npos || t.find("DOUB") != std::string::npos ||
+            t.find("NUM") != std::string::npos || t.find("BOOL") != std::string::npos)
+            v = Value::integer(0);
+        else if (t.find("BLOB") != std::string::npos)
+            v = Value::blob(std::string());
+        else
+            v = Value::text(std::string());
+        use.push_back({c, v});
+    }
+    if (use.empty()) return true;
+
+    std::string sql = "INSERT INTO " + quote(table) + " (";
+    for (size_t i = 0; i < use.size(); ++i) {
+        if (i) sql += ",";
+        sql += quote(use[i].first.name);
+    }
+    sql += ") VALUES (";
+    for (size_t i = 0; i < use.size(); ++i) {
+        if (i) sql += ",";
+        sql += "?";
+    }
+    sql += ")";
+
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+        error = table + ": " + sqlite3_errmsg(db);
+        return false;
+    }
+    for (size_t i = 0; i < use.size(); ++i) {
+        int p = (int)i + 1;
+        const Value& v = use[i].second;
+        int rc = SQLITE_OK;
+        switch (v.kind) {
+            case Value::Int: rc = sqlite3_bind_int64(st, p, v.i); break;
+            case Value::Real: rc = sqlite3_bind_double(st, p, v.r); break;
+            case Value::Text: rc = sqlite3_bind_text(st, p, v.s.c_str(), (int)v.s.size(), SQLITE_TRANSIENT); break;
+            case Value::Blob: rc = sqlite3_bind_blob(st, p, v.s.data(), (int)v.s.size(), SQLITE_TRANSIENT); break;
+        }
+        if (rc != SQLITE_OK) {
+            error = table + ": " + sqlite3_errmsg(db);
+            sqlite3_finalize(st);
+            return false;
+        }
+    }
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) {
+        error = table + ": " + sqlite3_errmsg(db);
+        sqlite3_finalize(st);
+        return false;
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+struct NamedTable {
+    std::string table, id_col, name_col;
+    bool exists = false;
+    std::vector<Column> cols;
+    std::map<std::string, long long> ids;
+    std::set<long long> used;
+};
+
+bool load_named(sqlite3* db, NamedTable& t, std::string& error) {
+    t.exists = table_exists(db, t.table);
+    if (!t.exists) return true;
+    t.cols = columns(db, t.table);
+    std::string sql = "SELECT " + quote(t.id_col) + "," + quote(t.name_col) + " FROM " + quote(t.table);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+        error = t.table + ": " + sqlite3_errmsg(db);
+        return false;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        long long id = sqlite3_column_int64(st, 0);
+        const unsigned char* n = sqlite3_column_text(st, 1);
+        std::string name = n ? (const char*)n : "";
+        t.used.insert(id);
+        if (!t.ids.count(name)) t.ids[name] = id;
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+std::set<long long> load_ids(sqlite3* db, const std::string& table, const std::string& id_col) {
+    std::set<long long> out;
+    std::string sql = "SELECT " + quote(id_col) + " FROM " + quote(table);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) out.insert(sqlite3_column_int64(st, 0));
+    }
+    if (st) sqlite3_finalize(st);
+    return out;
+}
+
+long long next_id(std::set<long long>& used) {
+    static std::mt19937_64 rng((uint64_t)std::random_device{}() ^ ((uint64_t)std::time(nullptr) << 32));
+    for (;;) {
+        long long v = (long long)(rng() & ((1ULL << 62) - 1));
+        if (v > 0 && used.insert(v).second) return v;
+    }
+}
+
+struct SortMap {
+    sqlite3* db = nullptr;
+    bool exists = false;
+    std::vector<Column> cols;
+    std::map<std::string, long long> orders;
+    long long next_order = 1;
+};
+
+bool load_sort_map(sqlite3* db, SortMap& sm, std::string& error) {
+    sm.db = db;
+    sm.exists = table_exists(db, "sort_map");
+    if (!sm.exists) return true;
+    sm.cols = columns(db, "sort_map");
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT name,name_order FROM sort_map", -1, &st, nullptr) != SQLITE_OK) {
+        error = std::string("sort_map: ") + sqlite3_errmsg(db);
+        return false;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char* n = sqlite3_column_text(st, 0);
+        if (!n) continue;
+        long long order = sqlite3_column_int64(st, 1);
+        sm.orders[(const char*)n] = order;
+        if (order >= sm.next_order) sm.next_order = order + 1;
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+long long sort_order(SortMap& sm, const std::string& name, std::string& error) {
+    if (!sm.exists || name.empty()) return 0;
+    auto it = sm.orders.find(name);
+    if (it != sm.orders.end()) return it->second;
+    long long order = sm.next_order++;
+    std::map<std::string, Value> v;
+    v["name"] = Value::text(name);
+    v["name_order"] = Value::integer(order);
+    v["name_section"] = Value::integer(0);
+    v["sort_key"] = Value::blob(lower(name));
+    if (!insert_row(sm.db, "sort_map", sm.cols, v, error)) return -1;
+    sm.orders[name] = order;
+    return order;
+}
+
+// The base location id whose path is iTunes_Control/Music. Older libraries use 0; a newer one may number it
+// differently (iOS 16+ uses 3840), so look at the table instead of assuming.
+bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, std::string& error) {
+    out = 0;
+    if (!table_exists(db, "base_location")) return true;
+    cols = columns(db, "base_location");
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT base_location_id, path FROM base_location ORDER BY base_location_id", -1, &st, nullptr) != SQLITE_OK) {
+        error = std::string("base_location: ") + sqlite3_errmsg(db);
+        return false;
+    }
+    const std::string needle = "iTunes_Control/Music";
+    bool found = false, have_zero = false, have_any = false;
+    long long zero_id = 0, any_id = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const long long id = sqlite3_column_int64(st, 0);
+        const unsigned char* p = sqlite3_column_text(st, 1);
+        std::string path = p ? (const char*)p : "";
+        while (!path.empty() && path.back() == '/') path.pop_back();
+        if (!have_any) { any_id = id; have_any = true; }
+        if (id == 0) { zero_id = id; have_zero = true; }
+        if (path == needle || (path.size() > needle.size() && path.compare(path.size() - needle.size(), needle.size(), needle) == 0 &&
+                               path[path.size() - needle.size() - 1] == '/')) {
+            out = id;
+            found = true;
+            break;
+        }
+    }
+    sqlite3_finalize(st);
+    if (found) return true;
+    if (have_zero) { out = zero_id; return true; }
+    if (have_any) { out = any_id; return true; }
+    std::map<std::string, Value> v;
+    v["base_location_id"] = Value::integer(0);
+    v["path"] = Value::text("iTunes_Control/Music");
+    if (!insert_row(db, "base_location", cols, v, error)) return false;
+    out = 0;
+    return true;
+}
+
+}  // namespace
+
+bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        error = db ? sqlite3_errmsg(db) : "cannot open the music library";
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    struct Closer {
+        sqlite3* db;
+        ~Closer() { sqlite3_close(db); }
+    } closer{db};
+
+    sqlite3_busy_timeout(db, 5000);
+    // Work on a single self-contained file: the copy may carry a WAL from the guest.
+    sqlite3_exec(db, "PRAGMA journal_mode=DELETE", nullptr, nullptr, nullptr);
+
+    if (!table_exists(db, "item") || !table_exists(db, "item_extra")) {
+        error = "this iOS has no MediaLibrary music database yet";
+        return false;
+    }
+    std::vector<Column> item_cols = columns(db, "item");
+    std::vector<Column> extra_cols = columns(db, "item_extra");
+    if (!has_column(item_cols, "item_pid") || !has_column(extra_cols, "item_pid") ||
+        !has_column(extra_cols, "title") || !has_column(extra_cols, "location")) {
+        error = "this iOS's music database has an unknown layout";
+        return false;
+    }
+
+    std::vector<Column> stats_cols;
+    bool stats_exists = table_exists(db, "item_stats");
+    if (stats_exists) stats_cols = columns(db, "item_stats");
+    std::vector<Column> search_cols;
+    bool search_exists = table_exists(db, "item_search");
+    if (search_exists) search_cols = columns(db, "item_search");
+
+    NamedTable artists, album_artists, albums, genres;
+    artists.table = "item_artist"; artists.id_col = "item_artist_pid"; artists.name_col = "item_artist";
+    album_artists.table = "album_artist"; album_artists.id_col = "album_artist_pid"; album_artists.name_col = "album_artist";
+    albums.table = "album"; albums.id_col = "album_pid"; albums.name_col = "album";
+    genres.table = "genre"; genres.id_col = "genre_id"; genres.name_col = "genre";
+    if (!load_named(db, artists, error) || !load_named(db, album_artists, error) ||
+        !load_named(db, albums, error) || !load_named(db, genres, error))
+        return false;
+
+    SortMap sort_map;
+    if (!load_sort_map(db, sort_map, error)) return false;
+
+    std::vector<Column> base_cols;
+    long long base_id = 0;
+    if (!find_base_location(db, base_cols, base_id, error)) return false;
+
+    std::set<long long> item_pids = load_ids(db, "item", "item_pid");
+    const long long now = (long long)std::time(nullptr) - 978307200;
+
+    auto ensure_named = [&](NamedTable& nt, const std::string& name, long long& out,
+                            const std::function<void(std::map<std::string, Value>&)>& fill) -> bool {
+        out = 0;
+        if (!nt.exists) return true;
+        auto it = nt.ids.find(name);
+        if (it != nt.ids.end()) {
+            out = it->second;
+            return true;
+        }
+        long long id = next_id(nt.used);
+        std::map<std::string, Value> v;
+        v[nt.id_col] = Value::integer(id);
+        v[nt.name_col] = Value::text(name);
+        fill(v);
+        if (!insert_row(db, nt.table, nt.cols, v, error)) return false;
+        nt.ids[name] = id;
+        out = id;
+        return true;
+    };
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        error = sqlite3_errmsg(db);
+        return false;
+    }
+
+    // New names take the next sort_map orders. Give them alphabetical ones so a fresh library lists in order.
+    std::vector<Track> ordered = tracks;
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Track& a, const Track& b) {
+        const std::string at = lower(a.title), bt = lower(b.title);
+        if (at != bt) return at < bt;
+        const std::string aa = lower(a.artist), ba = lower(b.artist);
+        if (aa != ba) return aa < ba;
+        return lower(a.album) < lower(b.album);
+    });
+
+    bool ok = true;
+    for (const Track& t : ordered) {
+        const std::string title = t.title.empty() ? "Unknown Title" : t.title;
+        const std::string artist = t.artist.empty() ? "Unknown Artist" : t.artist;
+        const std::string album = t.album.empty() ? "Unknown Album" : t.album;
+        const std::string album_artist = t.album_artist.empty() ? artist : t.album_artist;
+        const std::string genre = t.genre.empty() ? "Unknown Genre" : t.genre;
+        const long long ipid = next_id(item_pids);
+
+        long long artist_pid = 0, album_artist_pid = 0, album_pid = 0, genre_id = 0;
+        if (!ensure_named(artists, artist, artist_pid, [&](std::map<std::string, Value>& v) {
+                v["sort_item_artist"] = Value::text(artist);
+                v["series_name"] = Value::text("");
+                v["grouping_key"] = Value::text(lower(artist));
+                v["cloud_status"] = Value::integer(0);
+                v["representative_item_pid"] = Value::integer(ipid);
+            })) { ok = false; break; }
+        if (!ensure_named(album_artists, album_artist, album_artist_pid, [&](std::map<std::string, Value>& v) {
+                v["sort_album_artist"] = Value::text(album_artist);
+                v["grouping_key"] = Value::text(lower(album_artist));
+                v["cloud_status"] = Value::integer(0);
+                v["artwork_cache_id"] = Value::integer(0);
+                v["representative_item_pid"] = Value::integer(ipid);
+            })) { ok = false; break; }
+        if (!ensure_named(albums, album, album_pid, [&](std::map<std::string, Value>& v) {
+                v["sort_album"] = Value::text(album);
+                v["album_artist_pid"] = Value::integer(album_artist_pid);
+                v["representative_item_pid"] = Value::integer(ipid);
+                v["grouping_key"] = Value::text(lower(album));
+                v["cloud_status"] = Value::integer(0);
+                v["artwork_cache_id"] = Value::integer(0);
+                v["user_rating"] = Value::integer(0);
+                v["all_compilations"] = Value::integer(0);
+            })) { ok = false; break; }
+        if (!genre.empty() && !ensure_named(genres, genre, genre_id, [&](std::map<std::string, Value>& v) {
+                v["grouping_key"] = Value::text(lower(genre));
+                v["cloud_status"] = Value::integer(0);
+                v["representative_item_pid"] = Value::integer(ipid);
+            })) { ok = false; break; }
+
+        long long o_title = sort_order(sort_map, title, error);
+        long long o_artist = sort_order(sort_map, artist, error);
+        long long o_album = sort_order(sort_map, album, error);
+        long long o_album_artist = sort_order(sort_map, album_artist, error);
+        long long o_genre = genre.empty() ? 0 : sort_order(sort_map, genre, error);
+        if (o_title < 0 || o_artist < 0 || o_album < 0 || o_album_artist < 0 || o_genre < 0) { ok = false; break; }
+
+        std::map<std::string, Value> iv;
+        iv["item_pid"] = Value::integer(ipid);
+        iv["media_type"] = Value::integer(8);
+        iv["title_order"] = Value::integer(o_title);
+        iv["title_order_section"] = Value::integer(0);
+        iv["item_artist_pid"] = Value::integer(artist_pid);
+        iv["item_artist_order"] = Value::integer(o_artist);
+        iv["item_artist_order_section"] = Value::integer(0);
+        iv["series_name_order"] = Value::integer(0);
+        iv["series_name_order_section"] = Value::integer(0);
+        iv["album_pid"] = Value::integer(album_pid);
+        iv["album_order"] = Value::integer(o_album);
+        iv["album_order_section"] = Value::integer(0);
+        iv["album_artist_pid"] = Value::integer(album_artist_pid);
+        iv["album_artist_order"] = Value::integer(o_album_artist);
+        iv["album_artist_order_section"] = Value::integer(0);
+        iv["composer_pid"] = Value::integer(0);
+        iv["composer_order"] = Value::integer(0);
+        iv["composer_order_section"] = Value::integer(0);
+        iv["genre_id"] = Value::integer(genre_id);
+        iv["genre_order"] = Value::integer(o_genre);
+        iv["genre_order_section"] = Value::integer(0);
+        iv["disc_number"] = Value::integer(t.disc > 0 ? t.disc : 1);
+        iv["track_number"] = Value::integer(t.track > 0 ? t.track : 1);
+        iv["location_kind_id"] = Value::integer(1);
+        iv["store_link_id"] = Value::integer(0);
+        iv["category_id"] = Value::integer(0);
+        iv["base_location_id"] = Value::integer(base_id);
+        iv["exclude_from_shuffle"] = Value::integer(0);
+        iv["date_added"] = Value::integer(now);
+        iv["date_downloaded"] = Value::integer(now);
+        iv["date_modified"] = Value::integer(now);
+        if (!insert_row(db, "item", item_cols, iv, error)) { ok = false; break; }
+
+        long long ext = 0;
+        if (t.extension == "mp3") ext = 3;
+        else if (t.extension == "m4a" || t.extension == "m4b") ext = 2;
+
+        std::map<std::string, Value> ev;
+        ev["item_pid"] = Value::integer(ipid);
+        ev["title"] = Value::text(title);
+        ev["sort_title"] = Value::text(title);
+        ev["disc_count"] = Value::integer(t.disc_count > 0 ? t.disc_count : 1);
+        ev["track_count"] = Value::integer(t.track_count > 0 ? t.track_count : 1);
+        ev["artwork_cache_id"] = Value::integer(0);
+        ev["location_type"] = Value::integer(0);
+        ev["location"] = Value::text(t.location);
+        ev["extension"] = Value::integer(ext);
+        ev["date_created"] = Value::integer(now);
+        ev["file_size"] = Value::integer(t.file_size);
+        ev["file_creator"] = Value::integer(0);
+        ev["file_type"] = Value::integer(0);
+        ev["num_dir_levels_file"] = Value::integer(2);
+        ev["num_dir_levels_lib"] = Value::integer(2);
+        ev["media_kind"] = Value::integer(1);
+        ev["date_modified"] = Value::integer(now);
+        ev["total_time_ms"] = Value::integer(t.duration_ms);
+        ev["store_item_id"] = Value::integer(0);
+        ev["year"] = Value::integer(t.year);
+        if (!insert_row(db, "item_extra", extra_cols, ev, error)) { ok = false; break; }
+
+        if (stats_exists) {
+            std::map<std::string, Value> sv;
+            sv["item_pid"] = Value::integer(ipid);
+            sv["has_been_played"] = Value::integer(0);
+            sv["play_count_user"] = Value::integer(0);
+            sv["play_count_recent"] = Value::integer(0);
+            sv["skip_count_user"] = Value::integer(0);
+            sv["skip_count_recent"] = Value::integer(0);
+            sv["bookmark_time_ms"] = Value::integer(0);
+            sv["user_rating"] = Value::integer(0);
+            sv["hidden"] = Value::integer(0);
+            if (!insert_row(db, "item_stats", stats_cols, sv, error)) { ok = false; break; }
+        }
+        if (search_exists) {
+            std::map<std::string, Value> sv;
+            sv["item_pid"] = Value::integer(ipid);
+            sv["search_title"] = Value::integer(o_title);
+            sv["search_album"] = Value::integer(o_album);
+            sv["search_artist"] = Value::integer(o_artist);
+            sv["search_composer"] = Value::integer(0);
+            sv["search_album_artist"] = Value::integer(o_album_artist);
+            if (!insert_row(db, "item_search", search_cols, sv, error)) { ok = false; break; }
+        }
+    }
+
+    if (ok) {
+        if (sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            error = sqlite3_errmsg(db);
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            ok = false;
+        }
+    } else {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    return ok;
+}
+
+}}  // namespace kern::musicdb

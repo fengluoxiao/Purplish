@@ -107,6 +107,11 @@ list. Some are early bring-up.
 - **Touch ID** on the iPhone 5s: enrol a finger, unlock and set a passcode.
 - **Old movies and music** play on iPhone OS 1 to 3, including the video
   decoder and AAC audio.
+- **Your own music**: turn iOS off, open **Settings > <device> Settings >
+  Import Music…**, and pick MP3 or M4A files (other audio formats are converted
+  to M4A). They are added to the built-in Music / iTunes app's library
+  (MediaLibrary.sqlitedb, iOS 5 and later). iOS 1-4's iPod app keeps its
+  library in iTunesDB, which this importer does not write yet.
 - **Secure websites** work on old Safari: Purplish brings an up-to-date list of
   trusted certificates.
 - **Jailbreak tools**: file owners and permissions, `setuid` programs and `#!`

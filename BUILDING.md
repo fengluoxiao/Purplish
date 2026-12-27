@@ -88,6 +88,15 @@ Purplish needs JIT. Use one of these:
 On first boot, the app downloads Apple's firmware for the chosen device and builds the iOS system from it on the
 phone. Nothing from Apple is in this repo or in the app.
 
+## GitHub Actions
+
+Pushing to `main` runs `.github/workflows/ios-release.yml` on the `xcode-27`
+runner. It installs the Homebrew build tools, runs `apprt/ios/release.sh`, and
+uploads the IPA, TIPA and DEB as workflow artifacts (30 days). No signing
+certificate or Apple ID is needed; the packages are signed with `ldid` as the
+release script does. The workflow can also be started by hand with
+`workflow_dispatch`.
+
 ## Release builds
 
 ```sh

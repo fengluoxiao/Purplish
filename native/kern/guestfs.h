@@ -34,6 +34,10 @@ int purplish_fs_import(const char* root, const char* overlay, const char* host_f
 int purplish_fs_read(const char* root, const char* overlay, const char* path, size_t max, char** out, size_t* len);
 // Copies a guest file or folder (tree) out to the host path `host_to` (must not exist).
 int purplish_fs_export(const char* root, const char* overlay, const char* from, const char* host_to);
+// Replaces a guest file (or creates it) with `len` bytes from `data`; the parent folder must exist. The file is
+// written through the overlay rules (a rootfs file is hidden first), and gets the folder's owner like an import.
+// Not for a guest that is running: callers stop iOS first (a live SQLite database must not be swapped under it).
+int purplish_fs_write(const char* root, const char* overlay, const char* path, const void* data, size_t len);
 
 #ifdef __cplusplus
 }

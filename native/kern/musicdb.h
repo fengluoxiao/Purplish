@@ -1,0 +1,23 @@
+// The music library's SQLite database (MediaLibrary.sqlitedb, iOS 5+): adds tracks to the item tables the built-in
+// Music / iTunes app reads. The host app calls this from musicimport.cpp; it works on a host copy of the database
+// while iOS is off, so it never races the guest's own SQLite connection.
+#pragma once
+#include <string>
+#include <vector>
+
+namespace kern { namespace musicdb {
+
+struct Track {
+    std::string title, artist, album, album_artist, genre;
+    int year = 0, track = 0, track_count = 0, disc = 0, disc_count = 0;
+    long long duration_ms = 0;
+    std::string location;    // relative to iTunes_Control/Music, e.g. "F00/1A2B3C4D.mp3"
+    std::string extension;   // "mp3" or "m4a"
+    long long file_size = 0;
+};
+
+// Opens the SQLite file and inserts the tracks in one transaction. On failure the database is left unchanged and
+// `error` says what went wrong. Returns true on success.
+bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error);
+
+}}  // namespace kern::musicdb

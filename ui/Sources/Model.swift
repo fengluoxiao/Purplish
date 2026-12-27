@@ -118,6 +118,8 @@ protocol EmulatorBackend: AnyObject {
     func startBuiltInJIT() -> Bool           // start the built-in JIT helper; false = could not
     func connectLocalDevVPN()                // open LocalDevVPN to turn it on (it comes back to Purplish)
     func importPairingFile(_ url: URL) -> String?   // copy a picked pairing file for built-in JIT; nil = done, else why not
+    /// Settings > Import Music: add host audio files to the profile's built-in Music library. The iOS must be off.
+    func importMusic(urls: [URL], profile: String, osVersion: String, completion: @escaping (MusicImportOutcome) -> Void)
     func start()        // boot iOS (phase .ready waits for it)
     func setProfile(_ p: String) -> Bool   // device picked (--profile, e.g. ios6.1.3:n41ap), before boot only; false = refused
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
@@ -172,6 +174,10 @@ extension EmulatorBackend {
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool { false }
     /// Settings > Storage > Files: the guest filesystem of a profile's iOS. nil = not available here.
     func guestFiles(_ profile: String) -> GuestFiles? { nil }
+    /// Settings > Import Music: only the real Mac and iPhone apps implement it (apprt/shared/MusicImport.swift).
+    func importMusic(urls: [URL], profile: String, osVersion: String, completion: @escaping (MusicImportOutcome) -> Void) {
+        completion(MusicImportOutcome(fatal: "Importing music is not available here."))
+    }
     /// Touch ID: whether the finger on the Home button is an enrolled one (false: every match fails).
     func setFingerKnown(_ known: Bool) {}
 }
@@ -198,6 +204,23 @@ protocol GuestFiles: AnyObject {
     func importItem(_ url: URL, to path: String) throws   // a host file or folder, copied to the new guest path
     func exportItem(_ path: String, to url: URL) throws   // a guest file or folder, copied to the new host path
     func read(_ path: String, max: Int) throws -> Data   // a small guest file's contents (EFBIG past max)
+}
+
+/// Settings > Import Music: what the host importer added or skipped, shown in an alert. The native importer
+/// (native/kern/musicimport.cpp) writes the Music app's library database; the Swift side prepares the files.
+struct MusicImportOutcome {
+    var added = 0
+    var report = ""               // the native importer's lines ("Added 2 songs.", "Skipped ...")
+    var messages: [String] = []    // files that could not be read or converted on the host
+    var fatal: String?             // nothing could be done
+    var text: String {
+        var lines: [String] = []
+        if let fatal { lines.append(fatal) }
+        let r = report.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !r.isEmpty { lines.append(r) }
+        lines.append(contentsOf: messages)
+        return lines.joined(separator: "\n")
+    }
 }
 
 /// One guest finger in screen pixels; id stays the same while the finger is down (UITouch pointer, 0 for the mouse).

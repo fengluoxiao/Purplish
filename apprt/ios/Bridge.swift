@@ -25,6 +25,9 @@ final class DeviceBackend: EmulatorBackend {
     }
     func deletePackage(_ profile: String, userOnly: Bool) -> Bool { purplish_delete_package(profile, userOnly) != 0 }
     func guestFiles(_ profile: String) -> GuestFiles? { NativeGuestFiles(profile: profile) }
+    func importMusic(urls: [URL], profile: String, osVersion: String, completion: @escaping (MusicImportOutcome) -> Void) {
+        MusicImporter.importMusic(urls: urls, profile: profile, osVersion: osVersion, completion: completion)
+    }
     func touch(phase: Int, x: Int, y: Int) { purplish_touch(Int32(phase), Int32(x), Int32(y)) }
     func touches(_ t: [ScreenTouch]) {
         let c = t.map { PurplishTouch(id: $0.id, phase: Int32($0.phase), x: Int32($0.x), y: Int32($0.y)) }
