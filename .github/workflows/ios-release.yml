@@ -19,9 +19,6 @@ jobs:
     # The iOS 27.1 foldable hinge block is compiled out by apprt/ios/CMakeLists.txt on this SDK.
     runs-on: macos-26-intel
     timeout-minutes: 360
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,11 +26,24 @@ jobs:
           submodules: recursive
 
       - name: Show Xcode version
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          cmake --version | head -1
+          ninja --version
 
       - name: Install build tools
-        # The iOS release build uses native/gles' bundled mini-glib; Homebrew glib is only for the Mac app build.
-        run: brew install cmake ninja boost ldid
+        run: |
+          # cmake and ninja are on the runner. ldid and Boost headers come prebuilt: the Intel macOS 26 image has no
+          # Homebrew bottles for them, and brew would compile Boost's ICU dependencies and OpenSSL from source.
+          mkdir -p "$RUNNER_TEMP/tools"
+          curl -fsSL -o "$RUNNER_TEMP/tools/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+          chmod +x "$RUNNER_TEMP/tools/ldid"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          curl -fsSL -o "$RUNNER_TEMP/boost.tar.bz2" \
+            https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.bz2
+          tar -xjf "$RUNNER_TEMP/boost.tar.bz2" -C "$RUNNER_TEMP"
+          echo "BOOST_INCLUDE_DIR=$RUNNER_TEMP/boost_1_92_0" >> "$GITHUB_ENV"
 
       - name: Read version
         id: version
