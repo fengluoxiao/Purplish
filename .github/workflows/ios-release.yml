@@ -40,6 +40,9 @@ jobs:
             https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
           chmod +x "$RUNNER_TEMP/tools/ldid"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          # Xcode's script phases use their own PATH; /usr/local/bin is in it on the Intel runner.
+          sudo cp "$RUNNER_TEMP/tools/ldid" /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
           curl -fsSL -o "$RUNNER_TEMP/boost.tar.bz2" \
             https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.bz2
           tar -xjf "$RUNNER_TEMP/boost.tar.bz2" -C "$RUNNER_TEMP"
