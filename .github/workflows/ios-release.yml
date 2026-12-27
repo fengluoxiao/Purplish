@@ -32,7 +32,8 @@ jobs:
         run: xcodebuild -version
 
       - name: Install build tools
-        run: brew install cmake ninja boost glib ldid
+        # The iOS release build uses native/gles' bundled mini-glib; Homebrew glib is only for the Mac app build.
+        run: brew install cmake ninja boost ldid
 
       - name: Read version
         id: version
