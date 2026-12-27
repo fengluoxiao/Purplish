@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     name: Purplish IPA, TIPA and DEB
-    # Xcode 27 arm64 runners are capacity-constrained; this Intel image (Xcode 26.6) builds the same packages.
+    # The Xcode 27 arm64 image is capacity-constrained; this Intel image (Xcode 26.6) builds the same packages.
     # The iOS 27.1 foldable hinge block is compiled out by apprt/ios/CMakeLists.txt on this SDK.
     runs-on: macos-26-intel
     timeout-minutes: 360
@@ -33,14 +33,18 @@ jobs:
 
       - name: Install build tools
         run: |
-          # cmake and ninja are on the runner. ldid and Boost headers come prebuilt: the Intel macOS 26 image has no
-          # Homebrew bottles for them, and brew would compile Boost's ICU dependencies and OpenSSL from source.
+          # cmake and ninja are on the runner. ldid and Boost headers come prebuilt: Homebrew glib is only for the
+          # Mac app, and the Boost formula would pull in a large ICU build.
           mkdir -p "$RUNNER_TEMP/tools"
+          case "$(uname -m)" in
+            arm64) LDID=ldid_macosx_arm64 ;;
+            *)     LDID=ldid_macosx_x86_64 ;;
+          esac
           curl -fsSL -o "$RUNNER_TEMP/tools/ldid" \
-            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/$LDID"
           chmod +x "$RUNNER_TEMP/tools/ldid"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-          # Xcode's script phases use their own PATH; /usr/local/bin is in it on the Intel runner.
+          # Xcode's script phases use their own PATH; guest/build.sh also adds /usr/local/bin and /opt/homebrew/bin.
           sudo cp "$RUNNER_TEMP/tools/ldid" /usr/local/bin/ldid
           sudo chmod +x /usr/local/bin/ldid
           curl -fsSL -o "$RUNNER_TEMP/boost.tar.bz2" \

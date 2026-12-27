@@ -2,6 +2,9 @@
 # Builds the guest helpers for IPA installs (armv7, iOS 5.0 target = LC_UNIXTHREAD, stub libSystem; no iOS SDK needed)
 # into <out>: appinstalld (signed with installd's allowedSPI entitlement, needs ldid), syslogd-wrap and appcompat.dylib.
 set -e
+# Xcode script phases do not inherit the workflow's GITHUB_PATH; find ldid in the system/Homebrew prefixes.
+PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+export PATH
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh <out dir>}
 mkdir -p "$out"
@@ -31,6 +34,7 @@ xcrun -sdk iphoneos clang -target armv6-apple-ios3.0 -isysroot /dev/null -mno-th
 python3 "$here/armv6fix.py" obj "$o6/jbme.o"
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -dynamiclib \
   -install_name /usr/lib/purplish/jbme.dylib "$o6/jbme.o" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup \
+  -Wl,-not_for_dyld_shared_cache \
   -o "$out/jbme.armv6.dylib"
 python3 "$here/armv6fix.py" bin "$out/jbme.armv6.dylib"
 # cydiaui.dylib: Cydia's pre-iOS 7 install button and 1x logo on iOS 3-6 (see cydiaui.c). Fat armv6 + armv7: iOS 3.1.x
@@ -50,10 +54,10 @@ xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdl
   -install_name /usr/lib/purplish/appcompat.dylib "$here/appcompat.c" -L"$here" -lSystem -lobjc -o "$out/appcompat.dylib"
 # fullscreen.dylib: apps fill a non-stock panel size (PURPLISH_SCREEN; see fullscreen.c)
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
-  -install_name /usr/lib/purplish/fullscreen.dylib "$here/fullscreen.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -o "$out/fullscreen.dylib"
+  -install_name /usr/lib/purplish/fullscreen.dylib "$here/fullscreen.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache -o "$out/fullscreen.dylib"
 # jbme.dylib: JailbreakMe 3.0 in Safari on iOS 4.x (see jbme.c; 2.0 on iOS 3.1.x is jbme.armv6.dylib above): swaps the payload PDF for a host-side Cydia install
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -dynamiclib \
-  -install_name /usr/lib/purplish/jbme.dylib "$here/jbme.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -o "$out/jbme.dylib"
+  -install_name /usr/lib/purplish/jbme.dylib "$here/jbme.c" -L"$here" -lSystem -lobjc -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache -o "$out/jbme.dylib"
 # tlsshim.dylib: TLS 1.3/1.2 for iOS 4.x guests (see tls/tlsshim.c): mbedTLS (external-sources/mbedtls) + the root list.
 # Compiled against the SDK's C headers (types only), linked against the stub libSystem like the others. Skipped, with
 # a warning, without the mbedtls checkout (tools/fetch-external-sources.sh): the other helpers do not need it.

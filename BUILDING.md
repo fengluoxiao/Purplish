@@ -92,9 +92,9 @@ phone. Nothing from Apple is in this repo or in the app.
 
 Pushing to `main` runs `.github/workflows/ios-release.yml` on the
 `macos-26-intel` runner (Xcode 26.6; the Xcode 27 arm64 image is capacity
-constrained). It downloads a prebuilt `ldid` and Boost headers (the Intel image
-has no Homebrew bottles for them), runs `apprt/ios/release.sh`, and uploads the
-IPA, TIPA and DEB as workflow artifacts
+constrained). It downloads a prebuilt `ldid` (arm64 or x86_64, depending on the
+runner) and Boost headers, runs `apprt/ios/release.sh`, and uploads the IPA,
+TIPA and DEB as workflow artifacts
 (30 days). No signing certificate or Apple ID is needed; the packages are
 signed with `ldid` as the release script does. The workflow can also be started
 by hand with `workflow_dispatch`. With the iOS 27.1 SDK or newer the foldable
