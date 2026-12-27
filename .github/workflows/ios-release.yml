@@ -49,6 +49,17 @@ jobs:
         id: version
         run: echo "value=$(plutil -extract CFBundleShortVersionString raw apprt/ios/Info.plist)" >> "$GITHUB_OUTPUT"
 
+      - name: Check guest helpers
+        run: |
+          echo "ldid: $(command -v ldid)"
+          ldid -h 2>&1 | head -3 || true
+          mkdir -p "$RUNNER_TEMP/guest-check"
+          bash -x apprt/ios/guest/build.sh "$RUNNER_TEMP/guest-check" > "$RUNNER_TEMP/guest-check.log" 2>&1 || {
+            tail -80 "$RUNNER_TEMP/guest-check.log"
+            exit 1
+          }
+          echo "guest helpers built"
+
       - name: Build packages
         env:
           IPHONE_BUILD: ${{ runner.temp }}/ios-purplish-build-iphone
