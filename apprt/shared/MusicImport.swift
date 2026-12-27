@@ -88,11 +88,11 @@ enum MusicImporter {
         let all = try? await asset.load(.metadata)
 
         func stringValue(_ item: AVMetadataItem) async -> String? {
-            if let value = try? await item.load(.stringValue),
-               let s = value?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                return s
+            if let value = try? await item.load(.stringValue) {
+                let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
             }
-            if let value = try? await item.load(.numberValue), let n = value { return n.stringValue }
+            if let n = try? await item.load(.numberValue) { return n.stringValue }
             return nil
         }
         func commonString(_ key: AVMetadataKey) async -> String? {
@@ -110,7 +110,7 @@ enum MusicImporter {
             guard let all else { return (0, 0) }
             for id in identifiers {
                 guard let item = all.first(where: { $0.identifier == id }) else { continue }
-                if let value = try? await item.load(.numberValue), let n = value { return (n.int32Value, 0) }
+                if let n = try? await item.load(.numberValue) { return (n.int32Value, 0) }
                 if let s = await stringValue(item) {
                     let parts = s.split(separator: "/", maxSplits: 1)
                     let a = parts.first.flatMap { Int32(String($0).trimmingCharacters(in: .whitespaces)) } ?? 0
