@@ -20,8 +20,6 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
-      IPHONE_BUILD: ${{ runner.temp }}/ios-purplish-build-iphone
-      IOS16_BUILD: ${{ runner.temp }}/ios-purplish-build-ios16
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,6 +37,9 @@ jobs:
         run: echo "value=$(plutil -extract CFBundleShortVersionString raw apprt/ios/Info.plist)" >> "$GITHUB_OUTPUT"
 
       - name: Build packages
+        env:
+          IPHONE_BUILD: ${{ runner.temp }}/ios-purplish-build-iphone
+          IOS16_BUILD: ${{ runner.temp }}/ios-purplish-build-ios16
         run: zsh apprt/ios/release.sh "$RUNNER_TEMP/release"
 
       - name: Upload packages
