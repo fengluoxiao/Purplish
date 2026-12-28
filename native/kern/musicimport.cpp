@@ -639,7 +639,7 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     bool helper_done = false;
     const std::string done_prefix = "done\t" + id + "\t";
     const std::string fail_prefix = "failed\t" + id + "\t";
-    for (int attempt = 0; attempt < 300; ++attempt) {   // artwork generation may take a few extra seconds
+    for (int attempt = 0; attempt < 600; ++attempt) {   // integrity and artwork generation may take a few extra seconds
         std::string s;
         int e = 0;
         if (read_guest(root, overlay, status, s, e) &&

@@ -302,6 +302,42 @@ static int mc_responds(void* obj, const char* sel) {
     return responds(obj, sel_registerName("respondsToSelector:"), sel_registerName(sel)) & 0xff;
 }
 
+// Compute item_extra.integrity with a local ML3DatabaseConnection before medialibraryd starts. If the daemon starts
+// first, it can clear a track's location while integrity is still NULL.
+static void mc_update_integrity_local(void) {
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
+    void* ml = dlopen("/System/Library/PrivateFrameworks/MusicLibrary.framework/MusicLibrary", 1);
+    if (!ml) { mc_log("integrity: MusicLibrary unavailable"); return; }
+    void* c_lib = objc_getClass("ML3MusicLibrary");
+    void* c_conn = objc_getClass("ML3DatabaseConnection");
+    void* c_nsstr = objc_getClass("NSString");
+    void* c_pool = objc_getClass("NSAutoreleasePool");
+    if (!c_lib || !c_conn || !c_nsstr) { mc_log("integrity: ML3 classes missing"); return; }
+    void* pool = c_pool ? mc_msg0(mc_msg0(c_pool, "alloc"), "init") : 0;
+    void* path = mc_msg1(c_nsstr, "stringWithUTF8String:", "/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    void* conn = 0;
+    if (path && mc_responds(c_conn, "alloc")) {
+        void* alloc = mc_msg0(c_conn, "alloc");
+        if (alloc && mc_responds(alloc, "initWithDatabasePath:")) conn = mc_msg1(alloc, "initWithDatabasePath:", path);
+    }
+    if (!conn) {
+        mc_log("integrity: no local database connection");
+        if (pool) mc_msg0(pool, "drain");
+        return;
+    }
+    if (mc_responds(conn, "open")) mc_msg0(conn, "open");
+    if (mc_responds(c_lib, "updateTrackIntegrityOnConnection:")) {
+        int ok = ((int (*)(void*, void*, void*))objc_msgSend)(c_lib, sel_registerName("updateTrackIntegrityOnConnection:"), conn) & 0xff;
+        char msg[80];
+        snprintf(msg, sizeof msg, "integrity: local update returned %d", ok);
+        mc_log(msg);
+    } else {
+        mc_log("integrity: updateTrackIntegrityOnConnection unavailable");
+    }
+    if (mc_responds(conn, "close")) mc_msg0(conn, "close");
+    if (pool) mc_msg0(pool, "drain");
+}
+
 // Ask the phone's own ML3MusicLibrary to create the Artwork/Caches renditions for the originals we just wrote.
 // The Music app reads those renditions; a direct database import has the originals and tokens but not the caches.
 static void mc_generate_artwork(void) {
@@ -445,6 +481,7 @@ static void mc_handle_request(const char* id) {
         usleep(100000);
     }
     if (done) mc_apply_moves();
+    if (done) mc_update_integrity_local();
     mc_start_services(plist, plist[0] != 0);
     if (done) mc_generate_artwork();
     if (done) mc_status("done", id, "Music library updated; open Music");
