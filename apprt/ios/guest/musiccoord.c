@@ -359,6 +359,31 @@ static void mc_mkdirs(const char* path) {
     }
 }
 
+static int mc_copy_file(const char* src, const char* dst) {
+    int in = open(src, 0);
+    if (in < 0) return 0;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { close(in); return 0; }
+    char buf[65536];
+    int ok = 1;
+    for (;;) {
+        long r = read(in, buf, sizeof buf);
+        if (r < 0) { ok = 0; break; }
+        if (r == 0) break;
+        long off = 0;
+        while (off < r) {
+            long w = write(out, buf + off, (unsigned long)(r - off));
+            if (w <= 0) { ok = 0; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    close(in);
+    close(out);
+    if (ok) unlink(src);
+    return ok;
+}
+
 // The host staged the audio and artwork under Purplish/music-work because files created directly in the rootfs Music
 // directory while the guest is running were not visible to medialibraryd. Move them with guest syscalls after the
 // host has written the database and before medialibraryd starts.
@@ -382,6 +407,7 @@ static void mc_apply_moves(void) {
             const char* final = tab + 1;
             mc_mkdirs(final);
             if (rename(staging, final) == 0) ok++;
+            else if (mc_copy_file(staging, final)) ok++;
             else failed++;
         }
         line = nl ? nl + 1 : 0;

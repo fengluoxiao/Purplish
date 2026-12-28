@@ -426,7 +426,9 @@ static int music_import_common(const char* root, const char* overlay, const char
         if (a.host_path.empty() || a.relative_path.size() < 4) continue;
         std::error_code aec;
         if (!fs::is_regular_file(a.host_path, aec) || aec) { artwork_failed++; continue; }
-        const std::string dest = originals + "/" + a.relative_path;
+        // iOS 9's ML3Artwork appends ".jpeg" to artwork.relative_path when opening the original/cache files.
+        // Keep the database relative_path extensionless and write the actual image as <relative_path>.jpeg.
+        const std::string dest = originals + "/" + a.relative_path + ".jpeg";
         std::string copy_to = dest;
         if (hot) {
             copy_to = staging + "/artwork-" + std::to_string(art_stage_index++);
@@ -656,6 +658,15 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
         }
         return v;
     };
+    auto file_state = [&](const std::string& path) -> int {
+        char* b = nullptr;
+        size_t l = 0;
+        int fe = purplish_fs_read(root, overlay, path.c_str(), 1, &b, &l);
+        if (b) purplish_fs_free(b);
+        if (fe == 0 || fe == EFBIG) return 1;   // exists (possibly larger than one byte)
+        if (fe == ENOENT) return 0;
+        return -1;
+    };
     sqlite3_stmt* probe = nullptr;
     const bool have_flags = sqlite3_prepare_v2(db, "SELECT in_my_library, remote_location_id FROM item LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
     if (probe) sqlite3_finalize(probe);
@@ -677,7 +688,7 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
     const char* q = "SELECT e.title, i.in_my_library, i.remote_location_id, "
                     "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid), e.location_kind_id, "
                     "(SELECT audio_format FROM item_playback p WHERE p.item_pid=i.item_pid), "
-                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid) "
+                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid), e.location "
                     "FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
                     "ORDER BY i.date_added DESC LIMIT 3";
     if (have_flags && sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
@@ -691,6 +702,14 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
                  ", kind=" + std::to_string((int)sqlite3_column_int64(st, 4)) +
                  ", audio_format=" + (sqlite3_column_type(st, 5) == SQLITE_NULL ? std::string("none") : std::to_string((int)sqlite3_column_int64(st, 5))) +
                  ", duration=" + (sqlite3_column_type(st, 6) == SQLITE_NULL ? std::string("none") : std::to_string((long long)sqlite3_column_int64(st, 6))) + ").";
+            const unsigned char* loc = sqlite3_column_text(st, 7);
+            const std::string location = loc ? (const char*)loc : "";
+            std::string audio_state = "location empty";
+            if (!location.empty()) {
+                const int fs = file_state("/private/var/mobile/Media/iTunes_Control/Music/" + location);
+                audio_state = fs == 1 ? "present" : (fs == 0 ? "missing" : "unknown");
+            }
+            s += " [audio: " + audio_state + "]";
         }
         sqlite3_finalize(st);
     } else {
@@ -706,6 +725,20 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
             sqlite3_finalize(st);
         }
     }
+    int art_total = 0, art_present = 0;
+    sqlite3_stmt* ast = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT relative_path FROM artwork", -1, &ast, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(ast) == SQLITE_ROW) {
+            const unsigned char* rel = sqlite3_column_text(ast, 0);
+            if (!rel || !*rel) continue;
+            art_total++;
+            const std::string p = "/private/var/mobile/Media/iTunes_Control/iTunes/Artwork/Originals/" +
+                                  std::string((const char*)rel) + ".jpeg";
+            if (file_state(p) == 1) art_present++;
+        }
+        sqlite3_finalize(ast);
+    }
+    if (art_total > 0) s += " Artwork originals: " + std::to_string(art_present) + "/" + std::to_string(art_total) + " present (.jpeg).";
     sqlite3_close(db);
     const size_t n = std::min(s.size(), out_len - 1);
     std::memcpy(out, s.data(), n);

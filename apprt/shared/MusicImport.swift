@@ -352,7 +352,7 @@ private enum NativeMusicImport {
                 }
             }
             if !statusText.isEmpty { text += "\nMusic helper: " + statusText }
-            var summary = [CChar](repeating: 0, count: 2048)
+            var summary = [CChar](repeating: 0, count: 4096)
             if purplish_music_summary(root, overlay, &summary, summary.count) == 0 {
                 let s = String(cString: summary).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty { text += "\n" + s }
