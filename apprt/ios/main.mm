@@ -749,6 +749,10 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     if (url.empty()) unlink((m + "/server").c_str());
     else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
     ipa_server_set_music_dir(m + "/music-work");
+    // StoreServices media imports need the same URL bag / internal-build prefs as the iOS 5/6 App Store path.
+    // Without them iOS 9's itunesstored fetches the audio but never finishes the import (and retries on reboot).
+    if (!url.empty()) ipa_server_seed_prefs(ov, url);
+    ipa_server_seed_internal_build(ov, pkg + "/rootfs");
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/musicimportd.pid").c_str());
     unlink((m + "/music-status").c_str());
