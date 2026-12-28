@@ -339,6 +339,12 @@ static void mc_generate_artwork(void) {
         mc_msg1(lib, "autogenerateSupportedSizesForAllOriginalArtworkWithConnection:", conn);
         if (mc_responds(lib, "checkInDatabaseConnection:")) mc_msg1(lib, "checkInDatabaseConnection:", conn);
         mc_log("artwork: autogenerate requested");
+        // The class method with a distant connection may return NO; the instance method uses the library's own pool.
+        if (mc_responds(lib, "updateTrackIntegrity")) {
+            mc_msg0(lib, "updateTrackIntegrity");
+            mc_log("library: updateTrackIntegrity instance requested");
+            usleep(500000);
+        }
     } else {
         mc_log("artwork: no writer connection");
     }
@@ -381,6 +387,7 @@ static int mc_copy_file(const char* src, const char* dst) {
     close(in);
     close(out);
     if (ok) unlink(src);
+    else unlink(dst);
     return ok;
 }
 

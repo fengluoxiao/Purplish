@@ -52,6 +52,38 @@ bool read_guest(const char* root, const char* overlay, const std::string& path, 
     return true;
 }
 
+// Size of one file in a guest directory, read without opening the file itself (the copy can be large).
+bool guest_file_size(const char* root, const char* overlay, const std::string& dir, const std::string& name, uint64_t& size) {
+    char* buf = nullptr;
+    size_t len = 0;
+    if (purplish_fs_list(root, overlay, dir.c_str(), &buf, &len) != 0) return false;
+    bool found = false;
+    size_t pos = 0;
+    while (pos < len) {
+        const char* rec = buf + pos;
+        const size_t rlen = std::strlen(rec);
+        if (rlen) {
+            const std::string s(rec, rlen);
+            std::vector<std::string> f;
+            size_t start = 0;
+            while (f.size() < 5) {
+                const size_t t = s.find('\t', start);
+                if (t == std::string::npos) { f.push_back(s.substr(start)); break; }
+                f.push_back(s.substr(start, t - start));
+                start = t + 1;
+            }
+            if (f.size() >= 5 && f[4] == name) {
+                size = std::strtoull(f[1].c_str(), nullptr, 10);
+                found = true;
+                break;
+            }
+        }
+        pos += rlen + 1;
+    }
+    purplish_fs_free(buf);
+    return found;
+}
+
 bool write_host_file(const fs::path& path, const std::string& data) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
@@ -348,6 +380,13 @@ static int music_import_common(const char* root, const char* overlay, const char
             rep.line("Skipped " + label + ": " + std::string(std::strerror(e)));
             continue;
         }
+        uint64_t guest_size = 0;
+        if (!guest_file_size(root, overlay, dir, name, guest_size) || guest_size != (uint64_t)host_size) {
+            rep.line("Skipped " + label + ": the copied audio is incomplete (" + std::to_string((unsigned long long)guest_size) +
+                     " of " + std::to_string((unsigned long long)host_size) + " bytes).");
+            purplish_fs_remove(root, overlay, guest.c_str());
+            continue;
+        }
         copied.push_back(guest);
         if (hot) moves.push_back({guest, final_guest});
 
@@ -442,6 +481,16 @@ static int music_import_common(const char* root, const char* overlay, const char
             if (!dirs_ok) { artwork_failed++; continue; }
         }
         if (purplish_fs_import(root, overlay, a.host_path.c_str(), copy_to.c_str()) != 0) { artwork_failed++; continue; }
+        const uintmax_t art_host_size = fs::file_size(a.host_path, aec);
+        const size_t copy_slash = copy_to.rfind('/');
+        uint64_t art_guest_size = 0;
+        if (aec || copy_slash == std::string::npos ||
+            !guest_file_size(root, overlay, copy_to.substr(0, copy_slash), copy_to.substr(copy_slash + 1), art_guest_size) ||
+            art_guest_size != (uint64_t)art_host_size) {
+            artwork_failed++;
+            purplish_fs_remove(root, overlay, copy_to.c_str());
+            continue;
+        }
         if (hot) moves.push_back({copy_to, dest});
     }
 
@@ -688,7 +737,9 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
     const char* q = "SELECT e.title, i.in_my_library, i.remote_location_id, "
                     "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid), e.location_kind_id, "
                     "(SELECT audio_format FROM item_playback p WHERE p.item_pid=i.item_pid), "
-                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid), e.location "
+                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid), e.location, e.file_size, "
+                    "length(e.integrity), (SELECT bit_rate FROM item_playback p WHERE p.item_pid=i.item_pid), "
+                    "(SELECT sample_rate FROM item_playback p WHERE p.item_pid=i.item_pid) "
                     "FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
                     "ORDER BY i.date_added DESC LIMIT 3";
     if (have_flags && sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
@@ -704,12 +755,29 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
                  ", duration=" + (sqlite3_column_type(st, 6) == SQLITE_NULL ? std::string("none") : std::to_string((long long)sqlite3_column_int64(st, 6))) + ").";
             const unsigned char* loc = sqlite3_column_text(st, 7);
             const std::string location = loc ? (const char*)loc : "";
+            const long long expected_size = sqlite3_column_int64(st, 8);
+            const long long integrity_len = sqlite3_column_int64(st, 9);
+            const long long bit_rate = sqlite3_column_type(st, 10) == SQLITE_NULL ? -1 : sqlite3_column_int64(st, 10);
+            const long long sample_rate = sqlite3_column_type(st, 11) == SQLITE_NULL ? -1 : (long long)sqlite3_column_double(st, 11);
             std::string audio_state = "location empty";
             if (!location.empty()) {
-                const int fs = file_state("/private/var/mobile/Media/iTunes_Control/Music/" + location);
-                audio_state = fs == 1 ? "present" : (fs == 0 ? "missing" : "unknown");
+                const std::string full = "/private/var/mobile/Media/iTunes_Control/Music/" + location;
+                const size_t slash = full.rfind('/');
+                uint64_t gsize = 0;
+                if (slash == std::string::npos ||
+                    !guest_file_size(root, overlay, full.substr(0, slash), full.substr(slash + 1), gsize)) {
+                    audio_state = "missing";
+                } else if (expected_size > 0 && gsize != (uint64_t)expected_size) {
+                    audio_state = "size mismatch " + std::to_string((unsigned long long)gsize) + "/" +
+                                  std::to_string(expected_size);
+                } else {
+                    audio_state = "present";
+                }
             }
             s += " [audio: " + audio_state + "]";
+            s += " [bit_rate=" + (bit_rate < 0 ? std::string("none") : std::to_string(bit_rate)) +
+                 ", sample_rate=" + (sample_rate < 0 ? std::string("none") : std::to_string(sample_rate)) +
+                 ", integrity=" + std::to_string(integrity_len) + "]";
         }
         sqlite3_finalize(st);
     } else {
