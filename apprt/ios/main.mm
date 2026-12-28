@@ -742,6 +742,13 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     std::string m = ov + kIpaMedia;
     fs::create_directories(m + "/music-inbox", ec);
     fs::create_directories(m + "/music-work", ec);
+    fs::create_directories(m + "/work", ec);
+    // The helper fetches songs/artwork over HTTP from this loopback server (itunesstored accepts an HTTP asset;
+    // a file:// asset made it fail with "Cannot Download Song" on iOS 9).
+    std::string url = ipa_server_start(m + "/work");
+    if (url.empty()) unlink((m + "/server").c_str());
+    else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
+    ipa_server_set_music_dir(m + "/music-work");
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/musicimportd.pid").c_str());
     unlink((m + "/music-status").c_str());
@@ -818,6 +825,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     for (auto p : {real, ov + "/usr/local/bin/appinstalld", ov + "/usr/sbin/syslogd"}) chmod(p.c_str(), 0755);
     std::string m = ov + kIpaMedia;
     fs::create_directories(m + "/inbox", ec);
+    fs::create_directories(m + "/music-work", ec);
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/status").c_str());
     // App Store-style installs (placeholder icon + progress): appinstalld reads the server's URL from here.
@@ -834,6 +842,7 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     else if (FILE* f = fopen((m + "/server").c_str(), "w")) { fprintf(f, "%s\n", url.c_str()); fclose(f); }
     ipa_server_seed_prefs(ov, url);
     ipa_server_seed_internal_build(ov, pkg + "/rootfs");
+    ipa_server_set_music_dir(m + "/music-work");
     return true;
 }
 

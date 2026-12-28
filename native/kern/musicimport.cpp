@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -107,8 +109,22 @@ extern "C" int purplish_music_queue(const char* root, const char* overlay, const
     const std::string inbox = purplish + "/music-inbox";
     std::string pid;
     int e = 0;
-    bool helper = read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e);
-    if (!helper && e != ENXIO) { e = 0; helper = read_guest(root, overlay, purplish + "/musicimportd.pid", pid, e); }
+    auto helper_running = [&]() -> bool {
+        e = 0;
+        if (read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e)) return true;
+        if (e == ENXIO) return false;
+        e = 0;
+        return read_guest(root, overlay, purplish + "/musicimportd.pid", pid, e);
+    };
+    bool helper = helper_running();
+    // First boot: the helper may still be starting. Wait a few seconds for its pid file before giving up.
+    if (!helper && e != ENXIO) {
+        for (int attempt = 0; attempt < 8 && !helper; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            helper = helper_running();
+            if (e == ENXIO) break;
+        }
+    }
     if (!helper) {
         if (e == ENXIO) {
             rep.line("This iOS has not been started yet. Start it, wait for it to finish booting, then import music.");
@@ -139,13 +155,39 @@ extern "C" int purplish_music_queue(const char* root, const char* overlay, const
         if (ext != "mp3" && ext != "m4a") { rep.line("Skipped " + label + ": only MP3 and M4A files can be added."); continue; }
         const std::string name = hex_name() + "." + ext;
         const std::string sidecar = inbox + "/" + name + ".meta";
+        // Album artwork: copy the host image (if any) before the song. The helper reads its name from the sidecar's
+        // tenth field and gives the URL to StoreServices, which keeps it with the imported track.
+        std::string art_name;
+        const std::string art_host = t.artwork_path ? t.artwork_path : "";
+        if (!art_host.empty()) {
+            std::error_code aec;
+            const fs::path ap(art_host);
+            if (fs::is_regular_file(ap, aec) && !aec) {
+                std::string aext = ap.extension().string();
+                if (!aext.empty() && aext[0] == '.') aext.erase(0, 1);
+                std::transform(aext.begin(), aext.end(), aext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (aext != "jpg" && aext != "jpeg" && aext != "png") aext = "img";
+                const std::string an = name + ".art." + aext;
+                const std::string apart = inbox + "/." + an + ".part";
+                int ar = purplish_fs_import(root, overlay, art_host.c_str(), apart.c_str());
+                if (ar == 0) {
+                    ar = purplish_fs_move(root, overlay, apart.c_str(), (inbox + "/" + an).c_str());
+                    if (ar != 0) purplish_fs_remove(root, overlay, apart.c_str());
+                }
+                if (ar == 0) art_name = an;
+            }
+        }
         std::string meta = pct_enc(t.title ? t.title : "") + "\t" + pct_enc(t.artist ? t.artist : "") + "\t" +
                            pct_enc(t.album ? t.album : "") + "\t" + pct_enc(t.album_artist ? t.album_artist : "") + "\t" +
                            pct_enc(t.genre ? t.genre : "") + "\t" + std::to_string(t.year) + "\t" +
                            std::to_string(t.track) + "\t" + std::to_string(t.disc) + "\t" +
-                           std::to_string(t.duration_ms) + "\n";
+                           std::to_string(t.duration_ms) + "\t" + pct_enc(art_name) + "\n";
         int r = purplish_fs_write(root, overlay, sidecar.c_str(), meta.data(), meta.size());
-        if (r != 0) { rep.line("Skipped " + label + ": " + std::string(std::strerror(r))); continue; }
+        if (r != 0) {
+            if (!art_name.empty()) purplish_fs_remove(root, overlay, (inbox + "/" + art_name).c_str());
+            rep.line("Skipped " + label + ": " + std::string(std::strerror(r)));
+            continue;
+        }
         const std::string guest = inbox + "/" + name;
         // Copy to a dot-name first and rename it into place: the guest helper only picks up final names, so it can
         // never see a half-copied song.
@@ -157,6 +199,7 @@ extern "C" int purplish_music_queue(const char* root, const char* overlay, const
         }
         if (r != 0) {
             purplish_fs_remove(root, overlay, sidecar.c_str());
+            if (!art_name.empty()) purplish_fs_remove(root, overlay, (inbox + "/" + art_name).c_str());
             rep.line("Skipped " + label + ": " + std::string(std::strerror(r)));
             continue;
         }

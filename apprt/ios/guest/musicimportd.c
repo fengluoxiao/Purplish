@@ -55,6 +55,7 @@ static int exists(const char* path) { int fd = open(path, 0); if (fd < 0) return
 
 struct SongMeta {
     char title[256], artist[256], album[256], album_artist[256], genre[128];
+    char artwork[128];
     int year, track, disc;
     int duration_ms;
 };
@@ -88,16 +89,17 @@ static int parse_int(const char* s) {
 static int read_song_meta(const char* path, struct SongMeta* m) {
     char b[4096];
     if (!read_small(path, b, sizeof b)) return 0;
-    char* f[9]; int nf = 0; char* p = b;
-    while (nf < 9) {
+    char* f[10]; int nf = 0; char* p = b;
+    while (nf < 10) {
         f[nf++] = p;
-        if (nf == 9) break;
+        if (nf == 10) break;
         char* t = strchr(p, '\t');
-        if (!t) return 0;
+        if (!t) break;
         *t = 0;
         p = t + 1;
     }
-    char* nl = strchr(f[8], '\n'); if (nl) *nl = 0;
+    if (nf < 9) return 0;
+    char* nl = strchr(f[nf - 1], '\n'); if (nl) *nl = 0;
     memset(m, 0, sizeof *m);
     pct_dec(f[0], m->title, sizeof m->title);
     pct_dec(f[1], m->artist, sizeof m->artist);
@@ -108,8 +110,26 @@ static int read_song_meta(const char* path, struct SongMeta* m) {
     m->track = parse_int(f[6]);
     m->disc = parse_int(f[7]);
     m->duration_ms = parse_int(f[8]);
+    if (nf >= 10) pct_dec(f[9], m->artwork, sizeof m->artwork);
     return 1;
 }
+// The host's loopback HTTP server (Purplish/server) serves music-work at /music/<name>. itunesstored wants an HTTP
+// asset; fall back to the local file when there is no server.
+static void* url_for_music(const char* name, const char* file_path) {
+    void* c_url = objc_getClass("NSURL");
+    char base[200];
+    if (read_small(DIRP "/server", base, sizeof base)) {
+        for (char* p = base; *p; p++) if (*p == '\n' || *p == '\r') *p = 0;
+        if (base[0]) {
+            char url[1400];
+            snprintf(url, sizeof url, "%s/music/%s", base, name);
+            void* u = msg1(c_url, "URLWithString:", mkstr(0, url, 0x08000100));
+            if (u) return u;
+        }
+    }
+    return msg1(c_url, "fileURLWithPath:", mkstr(0, file_path, 0x08000100));
+}
+
 // Queue one song through StoreServices (the path libipodimport used on iOS 5/6). itunesstored imports the local
 // file into the Music library; the Music app then sees it through the normal media-library update path.
 static int store_import_song(const char* name) {
@@ -139,7 +159,7 @@ static int store_import_song(const char* name) {
         zero, mkstr(0, "is-in-queue", 0x08000100));
     void* md = msg1(msg0(c_md, "alloc"), "initWithDictionary:", dict);
     if (!md) { put_music_status("failed", name, "no download metadata"); return 0; }
-    void* fileURL = msg1(c_url, "fileURLWithPath:", mkstr(0, path, 0x08000100));
+    void* fileURL = url_for_music(name, path);
     msg1(md, "setCopyright:", mkstr(0, "Added with Purplish", 0x08000100));
     msg1(md, "setPurchaseDate:", msg0(c_date, "date"));
     msg1(md, "setPrimaryAssetURL:", fileURL);
@@ -153,6 +173,20 @@ static int store_import_song(const char* name) {
     msg1(md, "setDurationInMilliseconds:", dur);
     void* year = ((void* (*)(void*, void*, int))objc_msgSend)(c_num, sel_registerName("numberWithInt:"), m.year);
     msg1(md, "setReleaseYear:", year);
+    if (m.artwork[0]) {
+        char art_in[520], art_work[520];
+        snprintf(art_in, sizeof art_in, DIRP "/music-inbox/%s", m.artwork);
+        snprintf(art_work, sizeof art_work, DIRP "/music-work/%s", m.artwork);
+        if (exists(art_in)) rename(art_in, art_work);
+        if (exists(art_work)) {
+            void* artURL = url_for_music(m.artwork, art_work);
+            int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
+            if (responds(md, sel_registerName("respondsToSelector:"), sel_registerName("setFullSizeImageURL:")) & 0xff)
+                msg1(md, "setFullSizeImageURL:", artURL);
+            if (responds(md, sel_registerName("respondsToSelector:"), sel_registerName("setThumbnailImageURL:")) & 0xff)
+                msg1(md, "setThumbnailImageURL:", artURL);
+        }
+    }
     if (!g_song_queue) {
         void* kinds = msg0(c_q, "mediaDownloadKinds");
         if (!kinds) { put_music_status("failed", name, "no media download kinds"); return 0; }
@@ -161,7 +195,13 @@ static int store_import_song(const char* name) {
     if (!g_song_queue) { put_music_status("failed", name, "no media download queue"); return 0; }
     void* dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
     if (!dl) { put_music_status("failed", name, "no SSDownload"); return 0; }
-    int ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
+    int ok = 0;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
+        if (ok) break;
+        put_music_status("waiting", name, "itunesstored not ready");
+        usleep(1000000);
+    }
     if (!ok) { put_music_status("failed", name, "itunesstored refused the song"); return 0; }
     put_music_status("queued", name, m.title[0] ? m.title : name);
     return 1;

@@ -329,20 +329,16 @@ struct DeviceOptionsSection: View {
 
     private var musicMajor: Int { Int(m.osVersion.split(separator: ".").first ?? "") ?? 0 }
 
-    /// iOS 7+ imports while iOS runs: the guest helper queues the songs through StoreServices and the Music
-    /// library updates itself (no shutdown). iOS 5/6 can also write MediaLibrary.sqlitedb while iOS is off.
+    /// iOS 5+ imports while iOS runs: the guest helper queues the songs (with artwork) through StoreServices and
+    /// the Music library updates itself. No shutdown; the offline database writer is no longer used from here.
     private func startMusicImport() {
         if musicMajor < 5 { musicUnsupported = true; return }
         switch m.phase {
         case .running:
             musicPicker = true
         case .off, .ready:
-            if musicMajor >= 7 {
-                musicBlockedText = "Start iOS first, wait for it to finish booting, then tap Import Music again. On iOS 7 and later the running Music library imports the songs itself; no shutdown is needed."
-                musicBlocked = true
-            } else {
-                musicPicker = true
-            }
+            musicBlockedText = "Start iOS first, wait for it to finish booting, then tap Import Music again. The running Music library imports the songs itself; no shutdown is needed."
+            musicBlocked = true
         case .booting:
             musicBlockedText = "Wait for iOS to finish starting, then import music while it is running."
             musicBlocked = true
@@ -509,8 +505,8 @@ struct DeviceOptionsSection: View {
                     musicBlocked = true
                     return
                 }
-                if !hot && musicMajor >= 7 {
-                    musicBlockedText = "Start iOS and import while it is running: iOS 7 and later import through the guest Music library."
+                if !hot {
+                    musicBlockedText = "Start iOS and import while it is running: the guest Music library imports the songs."
                     musicBlocked = true
                     return
                 }
@@ -526,7 +522,7 @@ struct DeviceOptionsSection: View {
             }
         }
         .alert("Import Music", isPresented: $musicBlocked) {
-            if (m.phase == .off || m.phase == .ready) && musicMajor >= 7 {
+            if (m.phase == .off || m.phase == .ready) {
                 Button("Start iOS") { m.start() }
             }
             Button("OK", role: .cancel) {}
@@ -584,7 +580,7 @@ extension DeviceOptionsSection {
                 Button(musicImporting ? "Importing…" : "Import…") { startMusicImport() }.disabled(wipeBusy || musicImporting)
             } label: {
                 Text("Import Music")
-                Text("Adds MP3 and M4A files to the built-in Music / iTunes app of iOS 5 and later. Other audio formats are converted to M4A. On iOS 7 and later, import while iOS is running; iOS 5/6 can also import with iOS off.")
+                Text("Adds MP3 and M4A files to the built-in Music / iTunes app of iOS 5 and later, including embedded album artwork. Other audio formats are converted to M4A. Import while iOS is running; no shutdown is needed.")
             }
         }
         if m.precompileAvailable {

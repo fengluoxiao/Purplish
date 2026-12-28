@@ -18,6 +18,7 @@ typedef struct PurplishMusicTrack {
     const char* genre;
     int year, track, track_count, disc, disc_count;
     long long duration_ms;
+    const char* artwork_path; // optional host JPEG/PNG for the hot import's album artwork (may be NULL)
 } PurplishMusicTrack;
 
 // root/overlay: the profile's dirs from purplish_fs_paths. os_version: "6.1.4". Stop iOS before calling. Returns the

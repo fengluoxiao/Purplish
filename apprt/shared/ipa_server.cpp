@@ -32,6 +32,7 @@ namespace {
 std::mutex g_mu;
 std::string g_work;   // overlay .../Media/Purplish/work
 std::string g_base;   // http://127.0.0.1:<port>
+std::string g_music_dir;   // overlay .../Media/Purplish/music-work (GET /music/<name>)
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void logf(const char* fmt, ...) {
@@ -336,7 +337,8 @@ void put_side(const std::string& path, const std::string& body) {
     }
 }
 
-void serve_file(int fd, const std::string& path, const std::string& range, bool head, bool pace = false) {
+void serve_file(int fd, const std::string& path, const std::string& range, bool head, bool pace = false,
+                const char* ctype = "application/octet-stream") {
     int f = open(path.c_str(), O_RDONLY);
     struct stat st;
     if (f < 0 || fstat(f, &st) != 0) {
@@ -363,11 +365,11 @@ void serve_file(int fd, const std::string& path, const std::string& range, bool 
     uint64_t len = size ? b - a + 1 : 0;
     char h[400];
     int n = partial
-        ? snprintf(h, sizeof h, "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\n"
+        ? snprintf(h, sizeof h, "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
                    "Content-Range: bytes %llu-%llu/%llu\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
-                   (unsigned long long)len, (unsigned long long)a, (unsigned long long)b, (unsigned long long)size)
-        : snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %llu\r\n"
-                   "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n", (unsigned long long)len);
+                   ctype, (unsigned long long)len, (unsigned long long)a, (unsigned long long)b, (unsigned long long)size)
+        : snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
+                   "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n", ctype, (unsigned long long)len);
     bool ok = write_all(fd, h, (size_t)n);
     if (ok && !head && len) {
         // Pace the IPA transfer over ~kPaceSecs so SpringBoard's placeholder shows a moving progress bar: over loopback
@@ -491,12 +493,27 @@ void handle(int fd) {
     bool head = method == "HEAD";
     std::string query;
     if (size_t q = target.find('?'); q != std::string::npos) { query = target.substr(q + 1); target.resize(q); }
-    std::string base;
-    { std::lock_guard<std::mutex> lk(g_mu); base = g_base; }
+    std::string base, music_dir;
+    { std::lock_guard<std::mutex> lk(g_mu); base = g_base; music_dir = g_music_dir; }
     // iOS 7 appends "&os=7&locale=.." to the URL with no "?" before it, so match the prefix.
     if (target == "/bag.xml" || target.compare(0, 9, "/bag.xml&") == 0) {   // itunesstored's URL bag (ipa_server_seed_prefs points InitiateSessionURL here)
         logf("%s %s", method.c_str(), target.c_str());
         reply(fd, 200, "OK", "text/xml", url_bag(base), head);
+        close(fd);
+        return;
+    }
+    if (target.rfind("/music/", 0) == 0) {   // the guest music helper's audio and artwork files
+        std::string mname = pct_decode(target.substr(7));
+        logf("%s %s", method.c_str(), target.c_str());
+        if ((method != "GET" && !head) || mname.empty() || mname.find('/') != std::string::npos || mname[0] == '.' || music_dir.empty()) {
+            reply(fd, 404, "Not Found", "text/plain", "not found\n", head);
+        } else {
+            size_t dot = mname.rfind('.');
+            std::string ext = dot == std::string::npos ? "" : lower(mname.substr(dot + 1));
+            const char* ctype = ext == "mp3" ? "audio/mpeg" : ext == "m4a" ? "audio/mp4"
+                              : (ext == "jpg" || ext == "jpeg") ? "image/jpeg" : ext == "png" ? "image/png" : "application/octet-stream";
+            serve_file(fd, music_dir + "/" + mname, range, head, false, ctype);
+        }
         close(fd);
         return;
     }
@@ -640,6 +657,12 @@ std::string ipa_server_start(const std::string& work_dir) {
 static void mkdirs(const std::string& path) {   // mkdir -p
     for (size_t i = 1; i <= path.size(); i++)
         if (i == path.size() || path[i] == '/') mkdir(path.substr(0, i).c_str(), 0755);
+}
+
+// Directory served at GET /music/<name> for the guest music helper (audio and artwork files).
+void ipa_server_set_music_dir(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_music_dir = dir;
 }
 
 // Points the guest's itunesstored at this server's URL bag (GET /bag.xml): InitiateSessionURL + UnsignedBags in the

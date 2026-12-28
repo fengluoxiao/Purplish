@@ -15,6 +15,7 @@ private struct PreparedTrack {
     let disc: Int32
     let discCount: Int32
     let durationMs: Int32
+    let artworkURL: URL?
 }
 
 /// Settings > Import Music (ui/Sources/Pages.swift) on the real Mac and iPhone apps: reads audio metadata with
@@ -140,6 +141,19 @@ enum MusicImporter {
         let durationMs = (seconds.isFinite && seconds > 0)
             ? Int32(min(Double(Int32.max), (seconds * 1000).rounded())) : 0
 
+        // Album artwork: the common artwork item is the embedded JPEG/PNG. Keep it as a file for the hot import's
+        // StoreServices metadata (the offline database importer ignores it).
+        var artworkURL: URL?
+        if let art = common.first(where: { $0.commonKey == .commonKeyArtwork }),
+           let data = try? await art.load(.dataValue), !data.isEmpty {
+            let ext: String
+            if data.prefix(2) == Data([0xFF, 0xD8]) { ext = "jpg" }
+            else if data.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]) { ext = "png" }
+            else { ext = "img" }
+            let out = work.appendingPathComponent("artwork-\(index).\(ext)")
+            if (try? data.write(to: out)) != nil { artworkURL = out }
+        }
+
         var finalURL = source
         if ext != "mp3" && ext != "m4a" {
             let converted = work.appendingPathComponent("track-\(index).m4a")
@@ -148,7 +162,7 @@ enum MusicImporter {
         }
         return PreparedTrack(url: finalURL, title: title, artist: artist, album: album, albumArtist: albumArtist,
                              genre: genre, year: year, track: track, trackCount: trackCount, disc: disc,
-                             discCount: discCount, durationMs: durationMs)
+                             discCount: discCount, durationMs: durationMs, artworkURL: artworkURL)
     }
 
     private static func firstYear(in text: String) -> Int32? {
@@ -217,6 +231,7 @@ private enum NativeMusicImport {
             c.disc = t.disc
             c.disc_count = t.discCount
             c.duration_ms = Int64(t.durationMs)
+            c.artwork_path = cstr(t.artworkURL?.path ?? "")
             cTracks.append(c)
         }
         var report = [CChar](repeating: 0, count: 8192)

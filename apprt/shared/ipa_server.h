@@ -35,6 +35,8 @@ void ipa_server_seed_internal_build(const std::string& overlay, const std::strin
 bool ipa_macho_armv6_only(const std::string& path);
 // True when the Mach-O at path has an arm64 slice (64-bit iOS guest); the armv7 appinstalld helper cannot run there.
 bool ipa_macho_arm64(const std::string& path);
+// Directory served at GET /music/<name> for the guest's music helper (audio and artwork files). Call before iOS boots.
+void ipa_server_set_music_dir(const std::string& dir);
 
 // MinimumOSVersion check before an IPA is handed to iOS: "" when it fits os_version (or the IPA names none, or cannot be
 // read: iOS then decides), else a message for the user ("<App> needs iOS 6.0 or later. This iPhone runs iOS 5.1.1.").
