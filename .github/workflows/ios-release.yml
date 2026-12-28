@@ -15,9 +15,9 @@ concurrency:
 jobs:
   build:
     name: Purplish IPA, TIPA and DEB
-    # The Xcode 27 arm64 image is capacity-constrained; this Intel image (Xcode 26.6) builds the same packages.
-    # The iOS 27.1 foldable hinge block is compiled out by apprt/ios/CMakeLists.txt on this SDK.
-    runs-on: macos-26-intel
+    # The Intel Xcode 26 image is capacity-constrained; use the arm64 macOS 26 image while it is unavailable.
+    # The iOS 27.1 foldable hinge block is compiled out by apprt/ios/CMakeLists.txt on the Xcode 26 SDK.
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
       - name: Checkout
