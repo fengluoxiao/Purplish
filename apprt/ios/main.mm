@@ -718,8 +718,8 @@ static void seed_fullscreen(const std::string& ov, bool on) {
 }
 
 // Music import helper for iOS 7-10: 32-bit guests use the armv7 appinstalld in music-only mode; 64-bit guests use
-// the native arm64 musicimportd. The host's hot music import drops songs + metadata into Purplish/music-inbox. A
-// LaunchDaemon plist and the syslogd wrapper both start the helper; its pid file prevents duplicates.
+// the native arm64 musicimportd. The host's hot music import drops songs + metadata into Purplish/music-inbox. Only
+// the syslogd wrapper starts the helper (one path: two start paths raced and could queue a song twice).
 static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     const bool is64 = ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd");
     std::string inst = guest_resource(is64 ? @"musicimportd-arm64" : @"appinstalld");
@@ -753,24 +753,10 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     unlink((m + "/musicimportd.pid").c_str());
     unlink((m + "/music-status").c_str());
     if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
-    // iOS 7+ launchd reads job plists from the overlay; this starts the helper directly even when the syslogd
-    // wrapper is not run on that version. The helper's pid file keeps the two starts from duplicating.
-    std::string ld = ov + "/System/Library/LaunchDaemons";
-    fs::create_directories(ld, ec);
-    if (FILE* f = fopen((ld + "/com.purplish.music.plist").c_str(), "w")) {
-        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", f);
-        fputs("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n", f);
-        fputs("<plist version=\"1.0\">\n<dict>\n", f);
-        fputs("\t<key>Label</key>\n\t<string>com.purplish.music</string>\n", f);
-        fputs("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>", f);
-        fputs(helperPath.c_str(), f);
-        fputs("</string>\n\t</array>\n", f);
-        fputs("\t<key>RunAtLoad</key>\n\t<true/>\n", f);
-        fputs("\t<key>KeepAlive</key>\n\t<true/>\n", f);
-        fputs("\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n", f);
-        fputs("</dict>\n</plist>\n", f);
-        fclose(f);
-    }
+    // One startup path only. Delete an older build's LaunchDaemon plist and the other architecture's helper so
+    // neither can start a second instance (which used to import the same song twice).
+    unlink((ov + "/System/Library/LaunchDaemons/com.purplish.music.plist").c_str());
+    unlink((ov + (is64 ? "/usr/local/bin/appinstalld" : "/usr/local/bin/musicimportd")).c_str());
     LOG("music helper: %s", is64 ? "arm64 musicimportd" : "armv7 appinstalld");
     return true;
 }

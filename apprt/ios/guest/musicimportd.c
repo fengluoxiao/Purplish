@@ -198,6 +198,16 @@ static int store_import_song(const char* name) {
     int ok = 0;
     for (int attempt = 0; attempt < 6; attempt++) {
         ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
+        if (!ok) {
+            // addDownload: can return NO after it has already queued the download. Do not enqueue it twice on a retry.
+            int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
+            if (responds(g_song_queue, sel_registerName("respondsToSelector:"), sel_registerName("downloads")) & 0xff) {
+                void* qd = msg0(g_song_queue, "downloads");
+                if (qd && (responds(qd, sel_registerName("respondsToSelector:"), sel_registerName("containsObject:")) & 0xff)
+                    && (responds(qd, sel_registerName("containsObject:"), dl) & 0xff))
+                    ok = 1;
+            }
+        }
         if (ok) break;
         put_music_status("waiting", name, "itunesstored not ready");
         usleep(1000000);
@@ -231,23 +241,40 @@ static void music_poll(void) {
     put_music_status("importing", name, "queueing");
     store_import_song(name);
 }
-int main(void) {
-    mkdir(DIRP, 0755); mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
-    // One helper per boot (the syslogd wrapper and a LaunchDaemon may both start it).
-    int fd = open(DIRP "/musicimportd.pid", O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) {
-        char b[16] = {0};
-        int r = open(DIRP "/musicimportd.pid", 0);
+// One helper per boot. O_EXCL alone has a race: the winner creates the file before writing its pid, and a second
+// start could read it empty and take over. Wait for the winner's pid before declaring the file stale.
+static int claim_pid(const char* path) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0) {
+            char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid());
+            write(fd, b, (unsigned long)n); close(fd); return 1;
+        }
+        char b[32] = {0};
+        int r = open(path, 0);
         long n = r >= 0 ? read(r, b, sizeof b - 1) : 0;
         if (r >= 0) close(r);
         int pid = 0;
         for (long i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) pid = pid * 10 + (b[i] - '0');
-        if (pid > 0 && kill(pid, 0) == 0) return 0;
-        unlink(DIRP "/musicimportd.pid");
-        fd = open(DIRP "/musicimportd.pid", O_WRONLY | O_CREAT | O_EXCL, 0644);
-        if (fd < 0) return 0;
+        if (pid > 0) {
+            if (kill(pid, 0) == 0) return 0;
+            unlink(path);
+            continue;
+        }
+        usleep(50000);
     }
-    { char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid()); write(fd, b, (unsigned long)n); close(fd); }
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return 0;
+    char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid());
+    write(fd, b, (unsigned long)n); close(fd);
+    return 1;
+}
+
+int main(void) {
+    mkdir(DIRP, 0755); mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
+    // One helper per boot (the syslogd wrapper starts it).
+    if (!claim_pid(DIRP "/musicimportd.pid")) return 0;
     void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
     mkstr = cf ? dlsym(cf, "CFStringCreateWithCString") : 0;
     dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);

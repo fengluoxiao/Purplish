@@ -404,6 +404,16 @@ static int store_import_song(const char* name) {
     int ok = 0;
     for (int attempt = 0; attempt < 6; attempt++) {
         ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
+        if (!ok) {
+            // addDownload: can return NO after it has already queued the download. Do not enqueue it twice on a retry.
+            int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
+            if (responds(g_song_queue, sel_registerName("respondsToSelector:"), sel_registerName("downloads")) & 0xff) {
+                void* qd = msg0(g_song_queue, "downloads");
+                if (qd && (responds(qd, sel_registerName("respondsToSelector:"), sel_registerName("containsObject:")) & 0xff)
+                    && (responds(qd, sel_registerName("containsObject:"), dl) & 0xff))
+                    ok = 1;
+            }
+        }
         if (ok) break;
         put_music_status("waiting", name, "itunesstored not ready");
         usleep(1000000);
@@ -724,24 +734,41 @@ static int proc_pid(const char* comm) {
 }
 static int springboard_running(void) { return proc_pid("SpringBoard") != 0; }   // -1 (cannot tell): do not hold installs back
 
-int main(void) {
-    mkdir(DIRP, 0755); mkdir(DIRP "/inbox", 0777); mkdir(DIRP "/work", 0755);
-    mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
-    // One watcher per boot (launchd may restart syslogd). The host deletes the pid file at every start.
-    int fd = open(DIRP "/appinstalld.pid", O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) {
-        char b[16] = {0};
-        int r = open(DIRP "/appinstalld.pid", 0);
+// One helper per boot. O_EXCL alone has a race: the winner creates the file before writing its pid, and a second
+// start could read it empty and take over. Wait for the winner's pid before declaring the file stale.
+static int claim_pid(const char* path) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0) {
+            char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid());
+            write(fd, b, (unsigned long)n); close(fd); return 1;
+        }
+        char b[32] = {0};
+        int r = open(path, 0);
         long n = r >= 0 ? read(r, b, sizeof b - 1) : 0;
         if (r >= 0) close(r);
         int pid = 0;
         for (long i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) pid = pid * 10 + (b[i] - '0');
-        if (pid > 0 && kill(pid, 0) == 0) return 0;
-        unlink(DIRP "/appinstalld.pid");
-        fd = open(DIRP "/appinstalld.pid", O_WRONLY | O_CREAT | O_EXCL, 0644);
-        if (fd < 0) return 0;
+        if (pid > 0) {
+            if (kill(pid, 0) == 0) return 0;
+            unlink(path);
+            continue;
+        }
+        usleep(50000);
     }
-    { char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid()); write(fd, b, (unsigned long)n); close(fd); }
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return 0;
+    char b[16]; int n = snprintf(b, sizeof b, "%d\n", getpid());
+    write(fd, b, (unsigned long)n); close(fd);
+    return 1;
+}
+
+int main(void) {
+    mkdir(DIRP, 0755); mkdir(DIRP "/inbox", 0777); mkdir(DIRP "/work", 0755);
+    mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
+    // One watcher per boot (launchd may restart syslogd). The host deletes the pid file at every start.
+    if (!claim_pid(DIRP "/appinstalld.pid")) return 0;
 
     cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
     music_only = exists(DIRP "/music-only");
