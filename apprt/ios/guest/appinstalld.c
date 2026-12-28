@@ -411,7 +411,7 @@ static int store_import_song(const char* name) {
     if (responds(dl, sel_registerName("respondsToSelector:"), sel_registerName("setDownloadHandler:completionBlock:")) & 0xff) {
 #if defined(__clang__)
         void (^cb)(void) = ^{};
-        ((void (*)(void*, void*, void*, void*))objc_msgSend)(dl, sel_registerName("setDownloadHandler:completionBlock:"), 0, (void*)cb);
+        ((void (*)(void*, void*, void*, void (^)(void)))objc_msgSend)(dl, sel_registerName("setDownloadHandler:completionBlock:"), 0, cb);
 #else
         ((void (*)(void*, void*, void*, void*))objc_msgSend)(dl, sel_registerName("setDownloadHandler:completionBlock:"), 0, 0);
 #endif
