@@ -160,12 +160,12 @@ enum MusicImporter {
         var bitsPerChannel: Int32 = 0
         var gaplessHeuristic: Int32 = 0
         var gaplessDelay: Int32 = 0
-        var gaplessDrain: Int32 = 0
-        var gaplessResynch: Int32 = 0
+        let gaplessDrain: Int32 = 0
+        let gaplessResynch: Int32 = 0
         if let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
            let track = audioTracks.first,
            let descriptions = try? await track.load(.formatDescriptions),
-           let desc = descriptions.first as? CMAudioFormatDescription,
+           let desc = descriptions.first,
            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
             sampleRate = Int32(asbd.mSampleRate.rounded())
             channels = Int32(asbd.mChannelsPerFrame)
