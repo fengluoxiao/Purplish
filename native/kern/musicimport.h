@@ -19,6 +19,12 @@ typedef struct PurplishMusicTrack {
     int year, track, track_count, disc, disc_count;
     long long duration_ms;
     const char* artwork_path; // optional host JPEG/PNG for the hot import's album artwork (may be NULL)
+    // Audio descriptor for iOS 9's item_playback / location_kind_id (0 when the caller does not know it).
+    int audio_format;          // 601 ALAC, 502 AAC-LC, 301/302/303 MPEG-1/2/2.5 Layer III, 602 FLAC, 701 PCM
+    int sample_rate;           // Hz
+    int bit_rate;              // kb/s
+    long long duration_frames; // sample frames per channel
+    int gapless_heuristic, gapless_delay, gapless_drain, gapless_resynch;
 } PurplishMusicTrack;
 
 // root/overlay: the profile's dirs from purplish_fs_paths. os_version: "6.1.4". Stop iOS before calling. Returns the

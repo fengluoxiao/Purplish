@@ -11,6 +11,9 @@ struct Track {
     std::string title, artist, album, album_artist, genre;
     int year = 0, track = 0, track_count = 0, disc = 0, disc_count = 0;
     long long duration_ms = 0;
+    int audio_format = 0, sample_rate = 0, bit_rate = 0;
+    long long duration_frames = 0;
+    int gapless_heuristic = 0, gapless_delay = 0, gapless_drain = 0, gapless_resynch = 0;
     std::string location;    // relative to iTunes_Control/Music, e.g. "F00/1A2B3C4D.mp3"
     std::string extension;   // "mp3" or "m4a"
     long long file_size = 0;

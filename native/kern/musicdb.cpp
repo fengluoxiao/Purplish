@@ -40,6 +40,19 @@ std::string lower(std::string s) {
     return s;
 }
 
+// item_extra.location_kind_id values the Music library uses on iOS 9 (chapter 06 of the rustunes notes):
+// ALAC 26, AAC 12, MPEG audio 42, AIFF 44, WAV 45, FLAC 0.
+int location_kind_for_audio(int audio_format, const std::string& ext) {
+    if (audio_format == 601) return 26;
+    if (audio_format == 502 || audio_format == 508 || audio_format == 509 || audio_format == 1001) return 12;
+    if (audio_format == 301 || audio_format == 302 || audio_format == 303) return 42;
+    if (audio_format == 602) return 0;
+    if (audio_format == 701) return ext == "aiff" || ext == "aif" ? 44 : 45;
+    if (ext == "mp3") return 42;
+    if (ext == "m4a" || ext == "m4b") return 12;
+    return 0;
+}
+
 std::string quote(const std::string& s) {
     std::string out = "\"";
     for (char c : s) {
@@ -469,15 +482,20 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         return true;
     };
 
-    auto add_item_playback = [&](long long ipid, const std::string& ext) -> bool {
+    auto add_item_playback = [&](long long ipid, const Track& t) -> bool {
         if (!playback_exists) return true;
         std::map<std::string, Value> pv;
         pv["item_pid"] = Value::integer(ipid);
-        pv["audio_format"] = Value::integer(ext == "mp3" ? 301 : 0);
-        pv["bit_rate"] = Value::integer(0);
-        pv["sample_rate"] = Value::real(44100.0);
-        pv["duration"] = Value::integer(0);
+        pv["audio_format"] = Value::integer(t.audio_format);
+        pv["bit_rate"] = Value::integer(t.bit_rate);
+        pv["sample_rate"] = Value::real(t.sample_rate > 0 ? (double)t.sample_rate : 44100.0);
+        pv["duration"] = Value::integer(t.duration_frames);
         pv["data_kind"] = Value::integer(0);
+        pv["gapless_heuristic_info"] = Value::integer(t.gapless_heuristic);
+        pv["gapless_encoding_delay"] = Value::integer(t.gapless_delay);
+        pv["gapless_encoding_drain"] = Value::integer(t.gapless_drain);
+        pv["gapless_last_frame_resynch"] = Value::integer(t.gapless_resynch);
+        pv["volume_normalization_energy"] = Value::integer(0);
         return insert_row(db, "item_playback", playback_cols, pv, error);
     };
 
@@ -583,7 +601,10 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
                 std::string ext;
                 const size_t dot = r.second.rfind('.');
                 if (dot != std::string::npos) ext = lower(r.second.substr(dot + 1));
-                if (!add_item_playback(r.first, ext)) { ok = false; break; }
+                Track def;
+                def.extension = ext;
+                def.sample_rate = 44100;
+                if (!add_item_playback(r.first, def)) { ok = false; break; }
             }
         }
     }
@@ -692,6 +713,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         ev["artwork_cache_id"] = Value::integer(0);
         ev["location_type"] = Value::integer(0);
         ev["location"] = Value::text(t.location);
+        ev["location_kind_id"] = Value::integer(location_kind_for_audio(t.audio_format, t.extension));
         ev["extension"] = Value::integer(ext);
         ev["date_created"] = Value::integer(now);
         ev["file_size"] = Value::integer(t.file_size);
@@ -707,7 +729,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         if (!insert_row(db, "item_extra", extra_cols, ev, error)) { ok = false; break; }
 
         if (!add_item_store(ipid)) { ok = false; break; }
-        if (!add_item_playback(ipid, t.extension)) { ok = false; break; }
+        if (!add_item_playback(ipid, t)) { ok = false; break; }
         long long art_track = 0, art_album = 0;
         if (!add_artwork(ipid, album_pid, t.artwork_path, &art_track, &art_album)) { ok = false; break; }
         if (art_track > 0 && has_column(extra_cols, "artwork_cache_id")) {

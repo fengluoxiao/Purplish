@@ -357,6 +357,14 @@ static int music_import_common(const char* root, const char* overlay, const char
         m.disc = t.disc;
         m.disc_count = t.disc_count;
         m.duration_ms = t.duration_ms;
+        m.audio_format = t.audio_format;
+        m.sample_rate = t.sample_rate;
+        m.bit_rate = t.bit_rate;
+        m.duration_frames = t.duration_frames;
+        m.gapless_heuristic = t.gapless_heuristic;
+        m.gapless_delay = t.gapless_delay;
+        m.gapless_drain = t.gapless_drain;
+        m.gapless_resynch = t.gapless_resynch;
         m.location = "F00/" + name;
         m.extension = ext;
         m.file_size = (long long)host_size;
@@ -552,7 +560,7 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     bool helper_done = false;
     const std::string done_prefix = "done\t" + id + "\t";
     const std::string fail_prefix = "failed\t" + id + "\t";
-    for (int attempt = 0; attempt < 150; ++attempt) {
+    for (int attempt = 0; attempt < 300; ++attempt) {   // artwork generation may take a few extra seconds
         std::string s;
         int e = 0;
         if (read_guest(root, overlay, status, s, e) &&
@@ -627,13 +635,21 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
     const long long in_library = have_flags ? scalar("SELECT count(*) FROM item WHERE in_my_library=1") : -1;
     const long long store_rows = scalar("SELECT count(*) FROM item_store");
     const long long playback_rows = scalar("SELECT count(*) FROM item_playback");
+    const long long artwork_rows = scalar("SELECT count(*) FROM artwork");
+    const long long artwork_token_rows = scalar("SELECT count(*) FROM artwork_token");
+    const long long best_art_rows = scalar("SELECT count(*) FROM best_artwork_token");
     std::string s = "Library: " + std::to_string(items) + " items";
     if (have_flags) s += ", " + std::to_string(in_library) + " in My Music";
     s += ", " + (store_rows >= 0 ? std::to_string(store_rows) : std::string("no")) + " item_store rows, " +
-         (playback_rows >= 0 ? std::to_string(playback_rows) : std::string("no")) + " item_playback rows.";
+         (playback_rows >= 0 ? std::to_string(playback_rows) : std::string("no")) + " item_playback rows, " +
+         (artwork_rows >= 0 ? std::to_string(artwork_rows) : std::string("no")) + " artwork rows, " +
+         (artwork_token_rows >= 0 ? std::to_string(artwork_token_rows) : std::string("no")) + " artwork_token rows, " +
+         (best_art_rows >= 0 ? std::to_string(best_art_rows) : std::string("no")) + " best_artwork rows.";
     sqlite3_stmt* st = nullptr;
     const char* q = "SELECT e.title, i.in_my_library, i.remote_location_id, "
-                    "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid) "
+                    "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid), e.location_kind_id, "
+                    "(SELECT audio_format FROM item_playback p WHERE p.item_pid=i.item_pid), "
+                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid) "
                     "FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
                     "ORDER BY i.date_added DESC LIMIT 3";
     if (have_flags && sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
@@ -643,7 +659,10 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
             for (char& c : t) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
             s += " Newest: " + t + " (in_my_library=" + std::to_string((int)sqlite3_column_int64(st, 1)) +
                  ", remote=" + std::to_string((long long)sqlite3_column_int64(st, 2)) +
-                 ", store_rows=" + std::to_string((long long)sqlite3_column_int64(st, 3)) + ").";
+                 ", store_rows=" + std::to_string((long long)sqlite3_column_int64(st, 3)) +
+                 ", kind=" + std::to_string((int)sqlite3_column_int64(st, 4)) +
+                 ", audio_format=" + (sqlite3_column_type(st, 5) == SQLITE_NULL ? std::string("none") : std::to_string((int)sqlite3_column_int64(st, 5))) +
+                 ", duration=" + (sqlite3_column_type(st, 6) == SQLITE_NULL ? std::string("none") : std::to_string((long long)sqlite3_column_int64(st, 6))) + ").";
         }
         sqlite3_finalize(st);
     } else {

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Foundation
 import ImageIO
 
@@ -17,6 +18,14 @@ private struct PreparedTrack {
     let discCount: Int32
     let durationMs: Int32
     let artworkURL: URL?
+    let audioFormat: Int32
+    let sampleRate: Int32
+    let bitRate: Int32
+    let durationFrames: Int64
+    let gaplessHeuristic: Int32
+    let gaplessDelay: Int32
+    let gaplessDrain: Int32
+    let gaplessResynch: Int32
 }
 
 /// Settings > Import Music (ui/Sources/Pages.swift) on the real Mac and iPhone apps: reads audio metadata with
@@ -142,6 +151,56 @@ enum MusicImporter {
         let durationMs = (seconds.isFinite && seconds > 0)
             ? Int32(min(Double(Int32.max), (seconds * 1000).rounded())) : 0
 
+        // The Music library identifies the file by item_extra.location_kind_id and item_playback.audio_format.
+        // Read the real format, sample rate, bit rate and sample-frame duration instead of leaving them 0.
+        var audioFormat: Int32 = 0
+        var sampleRate: Int32 = 0
+        var bitRate: Int32 = 0
+        var channels: Int32 = 0
+        var bitsPerChannel: Int32 = 0
+        var gaplessHeuristic: Int32 = 0
+        var gaplessDelay: Int32 = 0
+        var gaplessDrain: Int32 = 0
+        var gaplessResynch: Int32 = 0
+        if let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
+           let track = audioTracks.first,
+           let descriptions = try? await track.load(.formatDescriptions),
+           let desc = descriptions.first as? CMAudioFormatDescription,
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+            sampleRate = Int32(asbd.mSampleRate.rounded())
+            channels = Int32(asbd.mChannelsPerFrame)
+            bitsPerChannel = Int32(asbd.mBitsPerChannel)
+            let fourcc = asbd.mFormatID
+            switch fourcc {
+            case 0x616C6163: // 'alac'
+                audioFormat = 601
+                let bits = bitsPerChannel > 0 ? bitsPerChannel : 16
+                bitRate = Int32((Double(sampleRate) * Double(bits) * Double(max(channels, 1))) / 1000.0)
+                gaplessHeuristic = 1
+            case 0x6D703461, 0x61616368, 0x61616370: // 'mp4a', 'aach', 'aacp'
+                audioFormat = fourcc == 0x61616368 ? 508 : (fourcc == 0x61616370 ? 509 : 502)
+                gaplessHeuristic = 1
+                gaplessDelay = 1024
+            case 0x2E6D7033, 0x6D703320: // '.mp3', 'mp3 '
+                audioFormat = sampleRate >= 32000 ? 301 : (sampleRate >= 16000 ? 302 : 303)
+            case 0x666C6163: // 'flac'
+                audioFormat = 602
+            case 0x6C70636D: // 'lpcm'
+                audioFormat = 701
+            default:
+                audioFormat = 0
+            }
+            if bitRate == 0, let rate = try? await track.load(.estimatedDataRate), rate > 0 {
+                bitRate = Int32((rate / 1000.0).rounded())
+            }
+            if bitRate == 0 {
+                if audioFormat == 502 || audioFormat == 508 || audioFormat == 509 { bitRate = 256 }
+                else if audioFormat == 301 || audioFormat == 302 || audioFormat == 303 { bitRate = 128 }
+            }
+        }
+        let durationFrames = sampleRate > 0
+            ? Int64((Double(durationMs) * Double(sampleRate) / 1000.0).rounded()) : 0
+
         // Album artwork: the common artwork item is the embedded JPEG/PNG. The library stores JPEG originals, so
         // convert any other embedded format before handing the cover to the native importer.
         var artworkURL: URL?
@@ -163,7 +222,10 @@ enum MusicImporter {
         }
         return PreparedTrack(url: finalURL, title: title, artist: artist, album: album, albumArtist: albumArtist,
                              genre: genre, year: year, track: track, trackCount: trackCount, disc: disc,
-                             discCount: discCount, durationMs: durationMs, artworkURL: artworkURL)
+                             discCount: discCount, durationMs: durationMs, artworkURL: artworkURL,
+                             audioFormat: audioFormat, sampleRate: sampleRate, bitRate: bitRate,
+                             durationFrames: durationFrames, gaplessHeuristic: gaplessHeuristic,
+                             gaplessDelay: gaplessDelay, gaplessDrain: gaplessDrain, gaplessResynch: gaplessResynch)
     }
 
     private static func firstYear(in text: String) -> Int32? {
@@ -243,6 +305,14 @@ private enum NativeMusicImport {
             c.disc_count = t.discCount
             c.duration_ms = Int64(t.durationMs)
             c.artwork_path = cstr(t.artworkURL?.path ?? "")
+            c.audio_format = t.audioFormat
+            c.sample_rate = t.sampleRate
+            c.bit_rate = t.bitRate
+            c.duration_frames = t.durationFrames
+            c.gapless_heuristic = t.gaplessHeuristic
+            c.gapless_delay = t.gaplessDelay
+            c.gapless_drain = t.gaplessDrain
+            c.gapless_resynch = t.gaplessResynch
             cTracks.append(c)
         }
         var report = [CChar](repeating: 0, count: 8192)

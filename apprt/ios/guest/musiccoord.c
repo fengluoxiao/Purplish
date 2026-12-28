@@ -297,6 +297,56 @@ static void mc_start_services(const char* plist, int found) {
     mc_log("start: medialibraryd requested; Music will reload on next open");
 }
 
+static int mc_responds(void* obj, const char* sel) {
+    int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
+    return responds(obj, sel_registerName("respondsToSelector:"), sel_registerName(sel)) & 0xff;
+}
+
+// Ask the phone's own ML3MusicLibrary to create the Artwork/Caches renditions for the originals we just wrote.
+// The Music app reads those renditions; a direct database import has the originals and tokens but not the caches.
+static void mc_generate_artwork(void) {
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
+    void* ml = dlopen("/System/Library/PrivateFrameworks/MusicLibrary.framework/MusicLibrary", 1);
+    if (!ml) { mc_log("artwork: MusicLibrary unavailable"); return; }
+    void* c_lib = objc_getClass("ML3MusicLibrary");
+    void* c_nsstr = objc_getClass("NSString");
+    void* c_pool = objc_getClass("NSAutoreleasePool");
+    if (!c_lib || !c_nsstr) { mc_log("artwork: ML3MusicLibrary missing"); return; }
+    void* pool = c_pool ? mc_msg0(mc_msg0(c_pool, "alloc"), "init") : 0;
+    void* path = mc_msg1(c_nsstr, "stringWithUTF8String:", "/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    void* lib = 0;
+    if (path && mc_responds(c_lib, "alloc")) {
+        void* alloc = mc_msg0(c_lib, "alloc");
+        if (alloc && mc_responds(alloc, "initWithPath:")) lib = mc_msg1(alloc, "initWithPath:", path);
+    }
+    if (!lib) {
+        mc_log("artwork: cannot open ML3MusicLibrary");
+        if (pool) mc_msg0(pool, "drain");
+        return;
+    }
+    if (!mc_responds(lib, "checkoutWriterConnection") ||
+        !mc_responds(lib, "autogenerateSupportedSizesForAllOriginalArtworkWithConnection:")) {
+        mc_log("artwork: autogenerate unavailable");
+        if (pool) mc_msg0(pool, "drain");
+        return;
+    }
+    void* conn = mc_msg0(lib, "checkoutWriterConnection");
+    if (conn) {
+        if (mc_responds(c_lib, "updateTrackIntegrityOnConnection:")) {
+            ((int (*)(void*, void*, void*))objc_msgSend)(c_lib, sel_registerName("updateTrackIntegrityOnConnection:"), conn);
+            mc_log("library: updateTrackIntegrity requested");
+        }
+        mc_msg1(lib, "autogenerateSupportedSizesForAllOriginalArtworkWithConnection:", conn);
+        if (mc_responds(lib, "checkInDatabaseConnection:")) mc_msg1(lib, "checkInDatabaseConnection:", conn);
+        mc_log("artwork: autogenerate requested");
+    } else {
+        mc_log("artwork: no writer connection");
+    }
+    mc_killall("Music", SIGTERM);
+    mc_killall("Music~iphone", SIGTERM);
+    if (pool) mc_msg0(pool, "drain");
+}
+
 static void mc_handle_request(const char* id) {
     char plist[600];
     plist[0] = 0;
@@ -317,6 +367,7 @@ static void mc_handle_request(const char* id) {
         usleep(100000);
     }
     mc_start_services(plist, plist[0] != 0);
+    if (done) mc_generate_artwork();
     if (done) mc_status("done", id, "Music library updated; open Music");
     else mc_status("failed", id, "the host did not finish the import");
     unlink(DIRP "/music-import-request");
