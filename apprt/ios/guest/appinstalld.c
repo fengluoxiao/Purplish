@@ -401,23 +401,9 @@ static int store_import_song(const char* name) {
     if (!g_song_queue) { put_music_status("failed", name, "no media download queue"); return 0; }
     void* dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
     if (!dl) { put_music_status("failed", name, "no SSDownload"); return 0; }
-    int ok = 0;
-    for (int attempt = 0; attempt < 6; attempt++) {
-        ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
-        if (!ok) {
-            // addDownload: can return NO after it has already queued the download. Do not enqueue it twice on a retry.
-            int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
-            if (responds(g_song_queue, sel_registerName("respondsToSelector:"), sel_registerName("downloads")) & 0xff) {
-                void* qd = msg0(g_song_queue, "downloads");
-                if (qd && (responds(qd, sel_registerName("respondsToSelector:"), sel_registerName("containsObject:")) & 0xff)
-                    && (responds(qd, sel_registerName("containsObject:"), dl) & 0xff))
-                    ok = 1;
-            }
-        }
-        if (ok) break;
-        put_music_status("waiting", name, "itunesstored not ready");
-        usleep(1000000);
-    }
+    // One call only: addDownload: can return NO after it has queued the download, and retrying enqueued the same
+    // song twice. A real failure is reported; the user can import again.
+    int ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;
     if (!ok) { put_music_status("failed", name, "itunesstored refused the song"); return 0; }
     put_music_status("queued", name, m.title[0] ? m.title : name);
     return 1;
@@ -833,6 +819,7 @@ int main(void) {
         dlopen("/System/Library/PrivateFrameworks/iTunesStore.framework/iTunesStore", 1);
     put_status("idle", 0, "", "ready");
     if (music_only) put_music_status("ready", "", "music helper");
+    if (music_only) usleep(3000000);   // let itunesstored come up before the first queue
 
     for (;;) {
         music_poll();
