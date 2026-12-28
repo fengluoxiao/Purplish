@@ -27,6 +27,16 @@ int purplish_music_import(const char* root, const char* overlay, const char* os_
                           const PurplishMusicTrack* tracks, int count,
                           char* report, size_t report_len);
 
+// Hot import while iOS runs: copies the files and a metadata sidecar into the guest's Purplish/music-inbox; the
+// guest helper (appinstalld) queues them through StoreServices so the running Music library imports them. No
+// database is touched here. Returns the number queued (>= 0) or a negative errno. `report` gets a summary.
+int purplish_music_queue(const char* root, const char* overlay, const char* os_version,
+                         const PurplishMusicTrack* tracks, int count,
+                         char* report, size_t report_len);
+
+// The guest helper's last hot-import status line (state\tfile\tdetail), or an errno when there is none yet.
+int purplish_music_status(const char* root, const char* overlay, char* out, size_t out_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -118,8 +118,9 @@ protocol EmulatorBackend: AnyObject {
     func startBuiltInJIT() -> Bool           // start the built-in JIT helper; false = could not
     func connectLocalDevVPN()                // open LocalDevVPN to turn it on (it comes back to Purplish)
     func importPairingFile(_ url: URL) -> String?   // copy a picked pairing file for built-in JIT; nil = done, else why not
-    /// Settings > Import Music: add host audio files to the profile's built-in Music library. The iOS must be off.
-    func importMusic(urls: [URL], profile: String, osVersion: String, completion: @escaping (MusicImportOutcome) -> Void)
+    /// Settings > Import Music: add host audio files to the profile's built-in Music library. hot = iOS is running:
+    /// queue them to the guest helper; else write the library database while iOS is off.
+    func importMusic(urls: [URL], profile: String, osVersion: String, hot: Bool, completion: @escaping (MusicImportOutcome) -> Void)
     func start()        // boot iOS (phase .ready waits for it)
     func setProfile(_ p: String) -> Bool   // device picked (--profile, e.g. ios6.1.3:n41ap), before boot only; false = refused
     func buildRootfs()  // get iOS from Apple's IPSW (phase .needRootfs waits for it)
@@ -175,7 +176,7 @@ extension EmulatorBackend {
     /// Settings > Storage > Files: the guest filesystem of a profile's iOS. nil = not available here.
     func guestFiles(_ profile: String) -> GuestFiles? { nil }
     /// Settings > Import Music: only the real Mac and iPhone apps implement it (apprt/shared/MusicImport.swift).
-    func importMusic(urls: [URL], profile: String, osVersion: String, completion: @escaping (MusicImportOutcome) -> Void) {
+    func importMusic(urls: [URL], profile: String, osVersion: String, hot: Bool, completion: @escaping (MusicImportOutcome) -> Void) {
         completion(MusicImportOutcome(fatal: "Importing music is not available here."))
     }
     /// Touch ID: whether the finger on the Home button is an enrolled one (false: every match fails).
@@ -210,6 +211,7 @@ protocol GuestFiles: AnyObject {
 /// (native/kern/musicimport.cpp) writes the Music app's library database; the Swift side prepares the files.
 struct MusicImportOutcome {
     var added = 0
+    var queued = 0                // hot import: songs handed to the guest helper for the running Music library
     var report = ""               // the native importer's lines ("Added 2 songs.", "Skipped ...")
     var messages: [String] = []    // files that could not be read or converted on the host
     var fatal: String?             // nothing could be done

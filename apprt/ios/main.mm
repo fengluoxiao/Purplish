@@ -717,6 +717,39 @@ static void seed_fullscreen(const std::string& ov, bool on) {
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
+// Music import helper for iOS 7-10 32-bit guests: appinstalld runs in music-only mode (no IPA/MobileInstallation
+// path); the host's hot music import drops songs + metadata into Purplish/music-inbox. The helper is armv7; skip
+// 64-bit guests (iPhone 6s), where it cannot run.
+static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
+    if (ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd")) {
+        LOG("music helper: 64-bit iOS guest; hot music import is off (armv7 helper)");
+        return false;
+    }
+    std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
+    if (inst.empty() || wrap.empty()) { LOG("no music import helper in this build"); return false; }
+    std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    fs::create_directories(ov + "/usr/sbin", ec);
+    fs::create_directories(ov + "/usr/local/bin", ec);
+    if (access(real.c_str(), F_OK) != 0 && !fs::copy_file(rootsl, real, ec)) {
+        LOG("music helper: cannot copy %s (%s)", rootsl.c_str(), ec.message().c_str());
+        return false;
+    }
+    bool ok = fs::copy_file(inst, ov + "/usr/local/bin/appinstalld", fs::copy_options::overwrite_existing, ec) &&
+              fs::copy_file(wrap, ov + "/usr/sbin/syslogd", fs::copy_options::overwrite_existing, ec);
+    if (!ok) { LOG("music helper: seed failed (%s)", ec.message().c_str()); return false; }
+    for (auto p : {real, ov + "/usr/local/bin/appinstalld", ov + "/usr/sbin/syslogd"}) chmod(p.c_str(), 0755);
+    std::string m = ov + kIpaMedia;
+    fs::create_directories(m + "/music-inbox", ec);
+    fs::create_directories(m + "/music-work", ec);
+    unlink((m + "/appinstalld.pid").c_str());
+    unlink((m + "/music-status").c_str());
+    if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
+    return true;
+}
+
+
 static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     // App installs (appinstalld + the App Store path) are tested on iOS 3, 4, 5 and 6; other versions boot without them.
     // The per-app fixes (appcompat.dylib) are iOS 6 only.
@@ -739,6 +772,12 @@ static bool seed_app_installer(const std::string& pkg, const std::string& ov) {
     if (is_ios6()) seed_tls_shim(ov);
     if (om == "7") { seed_tls_shim(ov, @"tlsshim-ios7"); set_exec_rule(kTlsShimAptRule, true); }   // fat arm64 (5s system apps) + armv7
     seed_fullscreen(ov, is_ios6());
+    // iOS 7-10 32-bit: no IPA installs, but appinstalld runs in music-only mode for hot Music imports.
+    if (om == "7" || om == "8" || om == "9" || om == "10") {
+        bool ok = seed_music_helper(pkg, ov);
+        if (ok) LOG("iOS %s: music import helper seeded (hot import)", om.c_str());
+        return ok;
+    }
     if (om != "2"&& om != "3" && om != "4" && om != "5" && !is_ios6()) { LOG("iOS %s: app installs and app fixes are off (iOS 2-6 only for now)", om.c_str()); return false; }
     if (is_ios6()) seed_app_compat(ov);
     // armv6 guests: the armv6 builds (armv6fix.py). iPhone OS 1/2 always are.

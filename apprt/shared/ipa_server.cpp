@@ -791,3 +791,23 @@ bool ipa_macho_armv6_only(const std::string& path) {
     }
     return le(0) == 0xfeedface && le(4) == 12 && le(8) == 6;   // thin armv6
 }
+
+bool ipa_macho_arm64(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    unsigned char h[8 + 32 * 20] = {0};
+    size_t n = fread(h, 1, sizeof h, f);
+    fclose(f);
+    if (n < 8) return false;
+    auto be = [&](int o) { return (uint32_t)h[o] << 24 | h[o + 1] << 16 | h[o + 2] << 8 | h[o + 3]; };
+    auto le = [&](int o) { return (uint32_t)h[o] | h[o + 1] << 8 | h[o + 2] << 16 | (uint32_t)h[o + 3] << 24; };
+    uint32_t m = be(0);
+    if (m == 0xcafebabe || m == 0xcafebabf) {   // fat: any arm64 slice?
+        uint32_t cnt = be(4);
+        size_t esz = m == 0xcafebabf ? 32 : 20;
+        for (uint32_t i = 0; i < cnt && 8 + (i + 1) * esz <= n; i++)
+            if (be(8 + (int)(i * esz)) == 0x0100000c) return true;
+        return false;
+    }
+    return le(0) == 0xfeedfacf && le(4) == 0x0100000c;   // thin arm64
+}

@@ -84,7 +84,99 @@ std::string hex_name() {
     return b;
 }
 
+std::string pct_enc(const std::string& s) {
+    static const char h[] = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+            o += (char)c;
+        else { o += '%'; o += h[c >> 4]; o += h[c & 15]; }
+    }
+    return o;
+}
+
 }  // namespace
+
+extern "C" int purplish_music_queue(const char* root, const char* overlay, const char* os_version,
+                                    const PurplishMusicTrack* tracks, int count,
+                                    char* report, size_t report_len) {
+    (void)os_version;
+    Report rep(report, report_len);
+    if (!root || !overlay || !tracks || count <= 0) { rep.line("No songs to import."); return -EINVAL; }
+    const std::string purplish = "/private/var/mobile/Media/Purplish";
+    const std::string inbox = purplish + "/music-inbox";
+    std::string pid;
+    int e = 0;
+    if (!read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e)) {
+        if (e == ENXIO) {
+            rep.line("This iOS has not been started yet. Start it, wait for it to finish booting, then import music.");
+            return -ENXIO;
+        }
+        rep.line("The music import helper is not running. Start iOS, wait for it to finish booting, then try again.");
+        return -ENOENT;
+    }
+    for (const std::string& d : {purplish, inbox}) {
+        int r = purplish_fs_mkdir(root, overlay, d.c_str());
+        if (r != 0 && r != EEXIST) {
+            rep.line("Could not create the music inbox: " + std::string(std::strerror(r)));
+            return -EIO;
+        }
+    }
+    int queued = 0;
+    for (int i = 0; i < count; ++i) {
+        const PurplishMusicTrack& t = tracks[i];
+        const std::string host = t.host_path ? t.host_path : "";
+        const std::string label = (t.title && *t.title) ? t.title : host.empty() ? "file" : fs::path(host).filename().string();
+        if (host.empty()) { rep.line("Skipped " + label + ": no file."); continue; }
+        std::error_code ec;
+        const fs::path hp(host);
+        if (!fs::is_regular_file(hp, ec) || ec) { rep.line("Skipped " + label + ": the file is not readable."); continue; }
+        std::string ext = hp.extension().string();
+        if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (ext != "mp3" && ext != "m4a") { rep.line("Skipped " + label + ": only MP3 and M4A files can be added."); continue; }
+        const std::string name = hex_name() + "." + ext;
+        const std::string sidecar = inbox + "/" + name + ".meta";
+        std::string meta = pct_enc(t.title ? t.title : "") + "\t" + pct_enc(t.artist ? t.artist : "") + "\t" +
+                           pct_enc(t.album ? t.album : "") + "\t" + pct_enc(t.album_artist ? t.album_artist : "") + "\t" +
+                           pct_enc(t.genre ? t.genre : "") + "\t" + std::to_string(t.year) + "\t" +
+                           std::to_string(t.track) + "\t" + std::to_string(t.disc) + "\t" +
+                           std::to_string(t.duration_ms) + "\n";
+        int r = purplish_fs_write(root, overlay, sidecar.c_str(), meta.data(), meta.size());
+        if (r != 0) { rep.line("Skipped " + label + ": " + std::string(std::strerror(r))); continue; }
+        const std::string guest = inbox + "/" + name;
+        // Copy to a dot-name first and rename it into place: the guest helper only picks up final names, so it can
+        // never see a half-copied song.
+        const std::string part = inbox + "/." + name + ".part";
+        r = purplish_fs_import(root, overlay, host.c_str(), part.c_str());
+        if (r == 0) {
+            r = purplish_fs_move(root, overlay, part.c_str(), guest.c_str());
+            if (r != 0) purplish_fs_remove(root, overlay, part.c_str());
+        }
+        if (r != 0) {
+            purplish_fs_remove(root, overlay, sidecar.c_str());
+            rep.line("Skipped " + label + ": " + std::string(std::strerror(r)));
+            continue;
+        }
+        queued++;
+    }
+    if (queued == 0) { rep.line("No songs were queued."); return 0; }
+    rep.line("Queued " + std::to_string(queued) + (queued == 1 ? " song" : " songs") +
+             " for the Music app. Open Music in a few seconds.");
+    return queued;
+}
+
+extern "C" int purplish_music_status(const char* root, const char* overlay, char* out, size_t out_len) {
+    if (!out || out_len == 0) return EINVAL;
+    out[0] = 0;
+    std::string s;
+    int e = 0;
+    if (!read_guest(root, overlay, "/private/var/mobile/Media/Purplish/music-status", s, e)) return e;
+    size_t n = std::min(s.size(), out_len - 1);
+    std::memcpy(out, s.data(), n);
+    out[n] = 0;
+    return 0;
+}
 
 extern "C" int purplish_music_import(const char* root, const char* overlay, const char* os_version,
                                      const PurplishMusicTrack* tracks, int count,

@@ -327,21 +327,27 @@ struct DeviceOptionsSection: View {
         }
     }
 
-    /// Import Music is only safe while iOS is off: the native importer swaps MediaLibrary.sqlitedb, which the Music
-    /// app and medialibraryd keep open while they run. Starting or building iOS asks to wait instead.
+    private var musicMajor: Int { Int(m.osVersion.split(separator: ".").first ?? "") ?? 0 }
+
+    /// iOS 7+ imports while iOS runs: the guest helper queues the songs through StoreServices and the Music
+    /// library updates itself (no shutdown). iOS 5/6 can also write MediaLibrary.sqlitedb while iOS is off.
     private func startMusicImport() {
-        if let major = Int(m.osVersion.split(separator: ".").first ?? ""), major < 5 {
-            musicUnsupported = true
-            return
-        }
+        if musicMajor < 5 { musicUnsupported = true; return }
         switch m.phase {
-        case .off, .ready:
+        case .running:
             musicPicker = true
-        case .running, .booting:
-            musicBlockedText = "Turn off \(m.deviceName) first: its music library can only be changed while iOS is off. After it shuts down, tap Import Music again."
+        case .off, .ready:
+            if musicMajor >= 7 {
+                musicBlockedText = "Start iOS first, wait for it to finish booting, then tap Import Music again. On iOS 7 and later the running Music library imports the songs itself; no shutdown is needed."
+                musicBlocked = true
+            } else {
+                musicPicker = true
+            }
+        case .booting:
+            musicBlockedText = "Wait for iOS to finish starting, then import music while it is running."
             musicBlocked = true
         default:
-            musicBlockedText = "Wait until iOS has finished starting or restoring, turn it off, then import music."
+            musicBlockedText = "Wait until iOS has finished starting or restoring, then import music."
             musicBlocked = true
         }
     }
@@ -496,14 +502,20 @@ struct DeviceOptionsSection: View {
             switch result {
             case .success(let urls):
                 guard !urls.isEmpty else { return }
-                // The device can be started from the menu on the Mac while the picker is open: check again.
-                guard m.phase == .off || m.phase == .ready else {
-                    musicBlockedText = "Turn off \(m.deviceName) first: its music library can only be changed while iOS is off."
+                // The device can be started/stopped from the menu on the Mac while the picker is open: check again.
+                let hot = m.phase == .running
+                if !hot && m.phase != .off && m.phase != .ready {
+                    musicBlockedText = "Wait for iOS to finish starting or stop, then try again."
+                    musicBlocked = true
+                    return
+                }
+                if !hot && musicMajor >= 7 {
+                    musicBlockedText = "Start iOS and import while it is running: iOS 7 and later import through the guest Music library."
                     musicBlocked = true
                     return
                 }
                 musicImporting = true
-                m.backend.importMusic(urls: urls, profile: m.profile, osVersion: m.osVersion) { outcome in
+                m.backend.importMusic(urls: urls, profile: m.profile, osVersion: m.osVersion, hot: hot) { outcome in
                     musicImporting = false
                     musicOutcome = outcome
                 }
@@ -513,15 +525,11 @@ struct DeviceOptionsSection: View {
                 musicOutcome = outcome
             }
         }
-        .alert("Turn Off iOS to Import Music", isPresented: $musicBlocked) {
-            if m.phase == .running || m.phase == .booting {
-                Button("Shut Down", role: .destructive) {
-                    if !m.backend.shutDown(force: false) { _ = m.backend.shutDown(force: true) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } else {
-                Button("OK", role: .cancel) {}
+        .alert("Import Music", isPresented: $musicBlocked) {
+            if (m.phase == .off || m.phase == .ready) && musicMajor >= 7 {
+                Button("Start iOS") { m.start() }
             }
+            Button("OK", role: .cancel) {}
         } message: {
             Text(musicBlockedText)
         }
@@ -576,7 +584,7 @@ extension DeviceOptionsSection {
                 Button(musicImporting ? "Importing…" : "Import…") { startMusicImport() }.disabled(wipeBusy || musicImporting)
             } label: {
                 Text("Import Music")
-                Text("Adds MP3 and M4A files to the built-in Music / iTunes app of iOS 5 and later. Other audio formats are converted to M4A. Turn iOS off first.")
+                Text("Adds MP3 and M4A files to the built-in Music / iTunes app of iOS 5 and later. Other audio formats are converted to M4A. On iOS 7 and later, import while iOS is running; iOS 5/6 can also import with iOS off.")
             }
         }
         if m.precompileAvailable {

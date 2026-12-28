@@ -33,15 +33,15 @@ enum MusicImporter {
     }
 
     /// Runs the whole import off the main thread; completion is called on the main thread.
-    static func importMusic(urls: [URL], profile: String, osVersion: String,
+    static func importMusic(urls: [URL], profile: String, osVersion: String, hot: Bool,
                             completion: @escaping (MusicImportOutcome) -> Void) {
         Task.detached(priority: .userInitiated) {
-            let outcome = await MusicImporter.run(urls: urls, profile: profile, osVersion: osVersion)
+            let outcome = await MusicImporter.run(urls: urls, profile: profile, osVersion: osVersion, hot: hot)
             await MainActor.run { completion(outcome) }
         }
     }
 
-    private static func run(urls: [URL], profile: String, osVersion: String) async -> MusicImportOutcome {
+    private static func run(urls: [URL], profile: String, osVersion: String, hot: Bool) async -> MusicImportOutcome {
         var outcome = MusicImportOutcome()
         guard !urls.isEmpty else { return outcome }
         let work = FileManager.default.temporaryDirectory
@@ -66,8 +66,9 @@ enum MusicImporter {
             outcome.messages.append("No songs were added.")
             return outcome
         }
-        let result = NativeMusicImport.run(tracks: tracks, profile: profile, osVersion: osVersion)
+        let result = NativeMusicImport.run(tracks: tracks, profile: profile, osVersion: osVersion, hot: hot)
         outcome.added = result.added
+        outcome.queued = result.queued
         outcome.report = result.report
         outcome.fatal = result.fatal
         return outcome
@@ -178,11 +179,12 @@ enum MusicImporter {
 private enum NativeMusicImport {
     struct Result {
         var added = 0
+        var queued = 0
         var report = ""
         var fatal: String?
     }
 
-    static func run(tracks: [PreparedTrack], profile: String, osVersion: String) -> Result {
+    static func run(tracks: [PreparedTrack], profile: String, osVersion: String, hot: Bool) -> Result {
         var root = [CChar](repeating: 0, count: 1024)
         var overlay = [CChar](repeating: 0, count: 1024)
         var erase = false
@@ -190,7 +192,7 @@ private enum NativeMusicImport {
             return Result(fatal: "This iOS has no files yet.")
         }
         guard !erase else {
-            return Result(fatal: "This iOS is queued for a reset. Start it once to finish, then turn it off and import music.")
+            return Result(fatal: "This iOS is queued for a reset. Start it once to finish, then import music.")
         }
         var keep: [UnsafeMutablePointer<CChar>] = []
         func cstr(_ s: String) -> UnsafePointer<CChar>? {
@@ -218,11 +220,25 @@ private enum NativeMusicImport {
             cTracks.append(c)
         }
         var report = [CChar](repeating: 0, count: 8192)
-        let n = cTracks.withUnsafeBufferPointer { buf in
-            purplish_music_import(root, overlay, osVersion, buf.baseAddress, Int32(buf.count), &report, report.count)
+        let n: Int32 = cTracks.withUnsafeBufferPointer { buf in
+            if hot {
+                return purplish_music_queue(root, overlay, osVersion, buf.baseAddress, Int32(buf.count), &report, report.count)
+            }
+            return purplish_music_import(root, overlay, osVersion, buf.baseAddress, Int32(buf.count), &report, report.count)
         }
-        let text = String(cString: report)
+        var text = String(cString: report)
         if n < 0 { return Result(fatal: text.isEmpty ? "Could not import music." : text) }
+        if hot {
+            // Give the guest helper a moment to pick the songs up and report what it did.
+            Thread.sleep(forTimeInterval: 1.0)
+            var status = [CChar](repeating: 0, count: 512)
+            if purplish_music_status(root, overlay, &status, status.count) == 0 {
+                let s = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\t", with: " ")
+                if !s.isEmpty { text += "\nMusic helper: " + s }
+            }
+            return Result(queued: Int(n), report: text, fatal: nil)
+        }
         return Result(added: Int(n), report: text, fatal: nil)
     }
 }
