@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ImageIO
 
 /// A host audio file prepared for the guest music library.
 private struct PreparedTrack {
@@ -141,17 +142,17 @@ enum MusicImporter {
         let durationMs = (seconds.isFinite && seconds > 0)
             ? Int32(min(Double(Int32.max), (seconds * 1000).rounded())) : 0
 
-        // Album artwork: the common artwork item is the embedded JPEG/PNG. Keep it as a file for the hot import's
-        // StoreServices metadata (the offline database importer ignores it).
+        // Album artwork: the common artwork item is the embedded JPEG/PNG. The library stores JPEG originals, so
+        // convert any other embedded format before handing the cover to the native importer.
         var artworkURL: URL?
         if let art = common.first(where: { $0.commonKey == .commonKeyArtwork }),
            let data = try? await art.load(.dataValue), !data.isEmpty {
-            let ext: String
-            if data.prefix(2) == Data([0xFF, 0xD8]) { ext = "jpg" }
-            else if data.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]) { ext = "png" }
-            else { ext = "img" }
-            let out = work.appendingPathComponent("artwork-\(index).\(ext)")
-            if (try? data.write(to: out)) != nil { artworkURL = out }
+            let out = work.appendingPathComponent("artwork-\(index).jpg")
+            if data.prefix(2) == Data([0xFF, 0xD8]) {
+                if (try? data.write(to: out)) != nil { artworkURL = out }
+            } else if let jpeg = jpegData(from: data), (try? jpeg.write(to: out)) != nil {
+                artworkURL = out
+            }
         }
 
         var finalURL = source
@@ -168,6 +169,16 @@ enum MusicImporter {
     private static func firstYear(in text: String) -> Int32? {
         guard let r = text.range(of: #"(19|20)\d{2}"#, options: .regularExpression) else { return nil }
         return Int32(text[r])
+    }
+
+    private static func jpegData(from data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     private static func transcode(_ asset: AVURLAsset, to out: URL) async throws {
@@ -243,15 +254,40 @@ private enum NativeMusicImport {
         }
         var text = String(cString: report)
         if n < 0 { return Result(fatal: text.isEmpty ? "Could not import music." : text) }
+        let major = Int(osVersion.split(separator: ".").first.map(String.init) ?? "0") ?? 0
         if hot {
-            // Give the guest helper a moment to pick the songs up and report what it did.
-            Thread.sleep(forTimeInterval: 1.0)
-            var status = [CChar](repeating: 0, count: 512)
-            if purplish_music_status(root, overlay, &status, status.count) == 0 {
-                let s = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\t", with: " ")
-                if !s.isEmpty { text += "\nMusic helper: " + s }
+            var statusText = ""
+            if major >= 7 {
+                // The native call waited for the helper to reload medialibraryd; read its final line (and poll a
+                // little in case the helper is still writing it).
+                let deadline = Date().addingTimeInterval(5)
+                while true {
+                    var status = [CChar](repeating: 0, count: 512)
+                    if purplish_music_status(root, overlay, &status, status.count) == 0 {
+                        let s = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
+                            .replacingOccurrences(of: "\t", with: " ")
+                        if !s.isEmpty { statusText = s }
+                        if s.hasPrefix("done") || s.hasPrefix("failed") { break }
+                    }
+                    if Date() >= deadline { break }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+            } else {
+                // iOS 5/6 still use the StoreServices inbox queue; give the helper a moment to pick the songs up.
+                Thread.sleep(forTimeInterval: 1.0)
+                var status = [CChar](repeating: 0, count: 512)
+                if purplish_music_status(root, overlay, &status, status.count) == 0 {
+                    statusText = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "\t", with: " ")
+                }
             }
+            if !statusText.isEmpty { text += "\nMusic helper: " + statusText }
+            var summary = [CChar](repeating: 0, count: 2048)
+            if purplish_music_summary(root, overlay, &summary, summary.count) == 0 {
+                let s = String(cString: summary).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { text += "\n" + s }
+            }
+            if major >= 7 { return Result(added: Int(n), report: text, fatal: nil) }
             return Result(queued: Int(n), report: text, fatal: nil)
         }
         return Result(added: Int(n), report: text, fatal: nil)

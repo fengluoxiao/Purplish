@@ -9,6 +9,8 @@
 // SpringBoard shows the placeholder icon with its progress bar and itunesstored installs the app through installd. If itunesstored never fetches the IPA, the direct MobileInstallationInstall path runs.
 // Needs installd's allowedSPI entitlement (appinstalld.entitlements, read from the signature by the emulator's AMFI)
 // and an unsigned-app-friendly libmis (the emulator's Kernel::patch_mis). Built by build.sh (armv7, stub libSystem).
+#include "musiccoord.h"
+
 typedef const void* CFTypeRef; typedef CFTypeRef CFStringRef, CFDictionaryRef, CFAllocatorRef, CFNumberRef;
 typedef unsigned long CFTypeID;
 typedef struct DIR DIR;
@@ -818,12 +820,11 @@ int main(void) {
     if (!dlopen("/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices", 1))
         dlopen("/System/Library/PrivateFrameworks/iTunesStore.framework/iTunesStore", 1);
     put_status("idle", 0, "", "ready");
-    if (music_only) put_music_status("ready", "", "music helper");
-    if (music_only) usleep(3000000);   // let itunesstored come up before the first queue
+    if (music_only) music_coord_init();
 
     for (;;) {
+        if (music_only) { music_coord_poll(); usleep(250000); continue; }
         music_poll();
-        if (music_only) { usleep(250000); continue; }
         char name[256] = "";
         // JailbreakMe: the host unpacked the Cydia bootstrap into the overlay (apprt/shared/jbme_install.h) and left
         // this marker. Cydia's boot job, as root: firmware packages, then uicache as mobile, which registers Cydia.app

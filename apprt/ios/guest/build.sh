@@ -9,8 +9,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh <out dir>}
 mkdir -p "$out"
 for t in appinstalld syslogd-wrap; do
+  extra=""
+  if [ "$t" = appinstalld ]; then extra="$here/musiccoord.c"; fi
   xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fblocks \
-    "$here/$t.c" "$here/start.s" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t"
+    "$here/$t.c" $extra "$here/start.s" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t"
 done
 # uicache: the iOS 8+ jailbreak's (see uicache.c).
 xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -mno-thumb -O1 -w -fblocks \
@@ -24,8 +26,15 @@ for t in appinstalld syslogd-wrap; do
   xcrun -sdk iphoneos clang -target armv6-apple-ios3.0 -isysroot /dev/null -mno-thumb -ffixed-r9 -O1 -w -fblocks \
     -fno-stack-protector -c "$here/$t.c" -o "$o6/$t.o"
   python3 "$here/armv6fix.py" obj "$o6/$t.o" "$o6/start.o"
+  extra=""
+  if [ "$t" = appinstalld ]; then
+    xcrun -sdk iphoneos clang -target armv6-apple-ios3.0 -isysroot /dev/null -mno-thumb -ffixed-r9 -O1 -w -fblocks \
+      -fno-stack-protector -c "$here/musiccoord.c" -o "$o6/musiccoord.o"
+    python3 "$here/armv6fix.py" obj "$o6/musiccoord.o"
+    extra="$o6/musiccoord.o"
+  fi
   xcrun -sdk iphoneos clang -target armv7-apple-ios5.0 -isysroot /dev/null -nostdlib -Wl,-no_pie \
-    "$o6/$t.o" "$o6/start.o" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t.armv6"
+    "$o6/$t.o" "$o6/start.o" $extra -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t.armv6"
   python3 "$here/armv6fix.py" bin "$out/$t.armv6"
 done
 # iOS 7+ arm64: the native 64-bit music helper and a 64-bit syslogd wrapper that starts it at boot. The wrapper
@@ -38,7 +47,7 @@ xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdl
   -DWRAP_CHILD='"/usr/local/bin/musicimportd"' "$here/syslogd-wrap.c" "$here/start64.s" \
   -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/syslogd-wrap-arm64"
 xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fno-stack-protector \
-  "$here/musicimportd.c" "$here/start64.s" -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/musicimportd-arm64"
+  "$here/musicimportd.c" "$here/musiccoord.c" "$here/start64.s" -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/musicimportd-arm64"
 rm -rf "$o64"
 ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-arm64"
 ldid -S "$out/syslogd-wrap-arm64"

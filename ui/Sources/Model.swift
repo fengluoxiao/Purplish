@@ -211,7 +211,7 @@ protocol GuestFiles: AnyObject {
 /// (native/kern/musicimport.cpp) writes the Music app's library database; the Swift side prepares the files.
 struct MusicImportOutcome {
     var added = 0
-    var queued = 0                // hot import: songs handed to the guest helper for the running Music library
+    var queued = 0                // hot import on iOS 5/6: songs handed to the guest StoreServices helper
     var report = ""               // the native importer's lines ("Added 2 songs.", "Skipped ...")
     var messages: [String] = []    // files that could not be read or converted on the host
     var fatal: String?             // nothing could be done

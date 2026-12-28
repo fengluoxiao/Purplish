@@ -3,6 +3,8 @@
 #include "kern/guestfs.h"
 #include "kern/musicdb.h"
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -99,9 +101,9 @@ std::string pct_enc(const std::string& s) {
 
 }  // namespace
 
-extern "C" int purplish_music_queue(const char* root, const char* overlay, const char* os_version,
-                                    const PurplishMusicTrack* tracks, int count,
-                                    char* report, size_t report_len) {
+static int music_queue_store(const char* root, const char* overlay, const char* os_version,
+                             const PurplishMusicTrack* tracks, int count,
+                             char* report, size_t report_len) {
     (void)os_version;
     Report rep(report, report_len);
     if (!root || !overlay || !tracks || count <= 0) { rep.line("No songs to import."); return -EINVAL; }
@@ -223,9 +225,9 @@ extern "C" int purplish_music_status(const char* root, const char* overlay, char
     return 0;
 }
 
-extern "C" int purplish_music_import(const char* root, const char* overlay, const char* os_version,
-                                     const PurplishMusicTrack* tracks, int count,
-                                     char* report, size_t report_len) {
+static int music_import_common(const char* root, const char* overlay, const char* os_version,
+                               const PurplishMusicTrack* tracks, int count,
+                               char* report, size_t report_len, bool hot) {
     Report rep(report, report_len);
     if (!root || !overlay || !tracks || count <= 0) {
         rep.line("No songs to import.");
@@ -249,7 +251,8 @@ extern "C" int purplish_music_import(const char* root, const char* overlay, cons
     }
     if (home.empty()) {
         if (last_err == ENXIO) {
-            rep.line("This iOS has not been started yet. Start it once, turn it off, then import music.");
+            rep.line(hot ? "The Music library is not ready yet. Open Music once, then try again."
+                         : "This iOS has not been started yet. Start it once, turn it off, then import music.");
             return -ENXIO;
         }
         if (last_err == EFBIG) {
@@ -261,7 +264,8 @@ extern "C" int purplish_music_import(const char* root, const char* overlay, cons
                      " keeps its music in iTunesDB. Adding music to the built-in player on iOS 1-4 is not supported yet.");
             return -ENOTSUP;
         }
-        rep.line("This iOS has no music library yet. Start it, open the Music app once, turn it off, then import again.");
+        rep.line(hot ? "This iOS has no music library yet. Open Music once, then try again."
+                     : "This iOS has no music library yet. Start it, open the Music app once, turn it off, then import again.");
         return -ENOENT;
     }
 
@@ -356,6 +360,7 @@ extern "C" int purplish_music_import(const char* root, const char* overlay, cons
         m.location = "F00/" + name;
         m.extension = ext;
         m.file_size = (long long)host_size;
+        m.artwork_path = t.artwork_path ? t.artwork_path : "";
         metas.push_back(std::move(m));
     }
 
@@ -368,7 +373,8 @@ extern "C" int purplish_music_import(const char* root, const char* overlay, cons
     }
 
     std::string error;
-    if (!kern::musicdb::import_tracks(tmp_db.string(), metas, error)) {
+    std::vector<kern::musicdb::ArtworkCopy> artwork_copies;
+    if (!kern::musicdb::import_tracks(tmp_db.string(), metas, error, &artwork_copies)) {
         rep.line("Could not update the music library: " + error);
         undo_files();
         return -EIO;
@@ -396,6 +402,266 @@ extern "C" int purplish_music_import(const char* root, const char* overlay, cons
         return -EIO;
     }
 
+    // The database rows point at the artwork originals; copy the JPEGs after the library is safely in place.
+    int artwork_failed = 0;
+    const std::string artwork_root = home + "/iTunes_Control/iTunes/Artwork";
+    for (const kern::musicdb::ArtworkCopy& a : artwork_copies) {
+        if (a.host_path.empty() || a.relative_path.size() < 4) continue;
+        std::error_code aec;
+        if (!fs::is_regular_file(a.host_path, aec) || aec) { artwork_failed++; continue; }
+        const std::string originals = artwork_root + "/Originals";
+        const std::string sub = originals + "/" + a.relative_path.substr(0, 2);
+        bool dirs_ok = true;
+        for (const std::string& d : {artwork_root, originals, sub}) {
+            int r = purplish_fs_mkdir(root, overlay, d.c_str());
+            if (r != 0 && r != EEXIST) { dirs_ok = false; break; }
+        }
+        if (!dirs_ok) { artwork_failed++; continue; }
+        const std::string dest = originals + "/" + a.relative_path;
+        if (purplish_fs_import(root, overlay, a.host_path.c_str(), dest.c_str()) != 0) artwork_failed++;
+    }
+
     rep.line("Added " + std::to_string(metas.size()) + (metas.size() == 1 ? " song." : " songs."));
+    if (artwork_failed) rep.line("Some album covers could not be copied.");
     return (int)metas.size();
+}
+
+static std::string trim_ws(std::string s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static bool helper_pid_now(const char* root, const char* overlay, std::string& pid) {
+    const std::string purplish = "/private/var/mobile/Media/Purplish";
+    int e = 0;
+    if (read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e)) {
+        pid = trim_ws(pid);
+        return !pid.empty();
+    }
+    if (e == ENXIO) return false;
+    e = 0;
+    if (read_guest(root, overlay, purplish + "/musicimportd.pid", pid, e)) {
+        pid = trim_ws(pid);
+        return !pid.empty();
+    }
+    return false;
+}
+
+static bool write_guest_atomic(const char* root, const char* overlay, const std::string& path, const std::string& body) {
+    const std::string tmp = path + ".tmp";
+    int e = purplish_fs_write(root, overlay, tmp.c_str(), body.data(), body.size());
+    if (e != 0) return false;
+    e = purplish_fs_move(root, overlay, tmp.c_str(), path.c_str());
+    if (e != 0) purplish_fs_remove(root, overlay, tmp.c_str());
+    return e == 0;
+}
+
+// iOS 7-10 hot import: the music-only helper stops medialibraryd and Music, then the host writes the library with
+// the same importer the offline path uses. The helper restarts medialibraryd after the host signals completion. The
+// songs are in "My Music" as soon as Music is reopened; no iOS restart and no StoreServices download are involved.
+static int music_queue_direct(const char* root, const char* overlay, const char* os_version,
+                              const PurplishMusicTrack* tracks, int count,
+                              char* report, size_t report_len) {
+    Report rep(report, report_len);
+    int valid = 0;
+    for (int i = 0; i < count; ++i) {
+        const PurplishMusicTrack& t = tracks[i];
+        const std::string host = t.host_path ? t.host_path : "";
+        if (host.empty()) continue;
+        std::error_code ec;
+        if (!fs::is_regular_file(host, ec) || ec) continue;
+        std::string ext = fs::path(host).extension().string();
+        if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (ext == "mp3" || ext == "m4a") valid++;
+    }
+    if (valid == 0) { rep.line("No songs were added."); return 0; }
+
+    std::string pid;
+    bool helper = helper_pid_now(root, overlay, pid);
+    if (!helper) {
+        for (int attempt = 0; attempt < 8 && !helper; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            helper = helper_pid_now(root, overlay, pid);
+        }
+    }
+    if (!helper) {
+        rep.line("The music import helper is not running. Start iOS, wait for it to finish booting, then try again.");
+        return -ENOENT;
+    }
+    const std::string purplish = "/private/var/mobile/Media/Purplish";
+    bool helper_ready = false;
+    for (int attempt = 0; attempt < 150 && !helper_ready; ++attempt) {
+        std::string r;
+        int e = 0;
+        if (read_guest(root, overlay, purplish + "/music-helper-ready", r, e) && trim_ws(r) == pid) helper_ready = true;
+        if (!helper_ready) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!helper_ready) {
+        rep.line("The music helper is still starting. Wait a few seconds and try again.");
+        return -EAGAIN;
+    }
+
+    const std::string music_dir = "/private/var/mobile/Media/iTunes_Control/Music";
+    const std::string f00 = music_dir + "/F00";
+    for (const std::string& d : {music_dir, f00}) {
+        int r = purplish_fs_mkdir(root, overlay, d.c_str());
+        if (r != 0 && r != EEXIST) {
+            rep.line("The Music folder is not ready yet. Open Music once, then try again.");
+            return -EIO;
+        }
+    }
+
+    const std::string request = purplish + "/music-import-request";
+    const std::string ready = purplish + "/music-import-ready";
+    const std::string done = purplish + "/music-import-done";
+    const std::string errorf = purplish + "/music-import-error";
+    const std::string status = purplish + "/music-status";
+    for (const std::string& p : {request, ready, done, errorf, status}) purplish_fs_remove(root, overlay, p.c_str());
+
+    const std::string id = hex_name();
+    if (!write_guest_atomic(root, overlay, request, id + "\n")) {
+        rep.line("Could not start the music import.");
+        return -EIO;
+    }
+
+    bool ready_ok = false, error_ok = false;
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        std::string s;
+        int e = 0;
+        if (read_guest(root, overlay, ready, s, e) && trim_ws(s) == id) { ready_ok = true; break; }
+        e = 0;
+        if (read_guest(root, overlay, errorf, s, e) && trim_ws(s) == id) { error_ok = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!ready_ok) {
+        purplish_fs_remove(root, overlay, request.c_str());
+        rep.line(error_ok ? "The music helper could not stop the Music library service."
+                          : "The music helper did not prepare the Music library in time.");
+        return -EIO;
+    }
+
+    char imp[8192] = {0};
+    const int added = music_import_common(root, overlay, os_version, tracks, count, imp, sizeof imp, true);
+    rep.text += imp;
+
+    write_guest_atomic(root, overlay, done, id + "\n");
+
+    bool helper_done = false;
+    const std::string done_prefix = "done\t" + id + "\t";
+    const std::string fail_prefix = "failed\t" + id + "\t";
+    for (int attempt = 0; attempt < 150; ++attempt) {
+        std::string s;
+        int e = 0;
+        if (read_guest(root, overlay, status, s, e) &&
+            (s.rfind(done_prefix, 0) == 0 || s.rfind(fail_prefix, 0) == 0)) {
+            helper_done = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    for (const std::string& p : {request, ready, done, errorf}) purplish_fs_remove(root, overlay, p.c_str());
+    if (added > 0) rep.line("Reopen Music to see the songs.");
+    if (!helper_done) rep.line("The music helper did not report completion; reopen Music to check.");
+    return added;
+}
+
+extern "C" int purplish_music_import(const char* root, const char* overlay, const char* os_version,
+                                     const PurplishMusicTrack* tracks, int count,
+                                     char* report, size_t report_len) {
+    return music_import_common(root, overlay, os_version, tracks, count, report, report_len, false);
+}
+
+extern "C" int purplish_music_queue(const char* root, const char* overlay, const char* os_version,
+                                    const PurplishMusicTrack* tracks, int count,
+                                    char* report, size_t report_len) {
+    const int major = os_version ? std::atoi(os_version) : 0;
+    if (major >= 7) return music_queue_direct(root, overlay, os_version, tracks, count, report, report_len);
+    return music_queue_store(root, overlay, os_version, tracks, count, report, report_len);
+}
+
+// Read-only summary of the running library, for the Import Music result: the count and the newest items with their
+// in_my_library / item_store state. This tells the user (and the next bug report) whether StoreServices inserted the
+// song at all and whether iOS marked it as part of the library.
+extern "C" int purplish_music_summary(const char* root, const char* overlay, char* out, size_t out_len) {
+    if (!out || out_len == 0 || !root || !overlay) return EINVAL;
+    out[0] = 0;
+    const std::string db_guest = "/private/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb";
+    std::string db_bytes;
+    int e = 0;
+    if (!read_guest(root, overlay, db_guest, db_bytes, e)) return e ? e : -ENOENT;
+    const fs::path tmp = make_temp_dir();
+    if (tmp.empty()) return -EIO;
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+    } cleanup{tmp};
+    if (!write_host_file(tmp / "MediaLibrary.sqlitedb", db_bytes)) return -EIO;
+    for (const char* suffix : {"-wal", "-journal"}) {
+        std::string side;
+        int se = 0;
+        if (read_guest(root, overlay, db_guest + suffix, side, se))
+            write_host_file(tmp / (std::string("MediaLibrary.sqlitedb") + suffix), side);
+    }
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2((tmp / "MediaLibrary.sqlitedb").string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return -EIO;
+    }
+    auto scalar = [&](const char* sql) -> long long {
+        sqlite3_stmt* st = nullptr;
+        long long v = -1;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+            sqlite3_finalize(st);
+        }
+        return v;
+    };
+    sqlite3_stmt* probe = nullptr;
+    const bool have_flags = sqlite3_prepare_v2(db, "SELECT in_my_library, remote_location_id FROM item LIMIT 0", -1, &probe, nullptr) == SQLITE_OK;
+    if (probe) sqlite3_finalize(probe);
+    const long long items = scalar("SELECT count(*) FROM item");
+    const long long in_library = have_flags ? scalar("SELECT count(*) FROM item WHERE in_my_library=1") : -1;
+    const long long store_rows = scalar("SELECT count(*) FROM item_store");
+    const long long playback_rows = scalar("SELECT count(*) FROM item_playback");
+    std::string s = "Library: " + std::to_string(items) + " items";
+    if (have_flags) s += ", " + std::to_string(in_library) + " in My Music";
+    s += ", " + (store_rows >= 0 ? std::to_string(store_rows) : std::string("no")) + " item_store rows, " +
+         (playback_rows >= 0 ? std::to_string(playback_rows) : std::string("no")) + " item_playback rows.";
+    sqlite3_stmt* st = nullptr;
+    const char* q = "SELECT e.title, i.in_my_library, i.remote_location_id, "
+                    "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid) "
+                    "FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
+                    "ORDER BY i.date_added DESC LIMIT 3";
+    if (have_flags && sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* title = sqlite3_column_text(st, 0);
+            std::string t = title ? (const char*)title : "";
+            for (char& c : t) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            s += " Newest: " + t + " (in_my_library=" + std::to_string((int)sqlite3_column_int64(st, 1)) +
+                 ", remote=" + std::to_string((long long)sqlite3_column_int64(st, 2)) +
+                 ", store_rows=" + std::to_string((long long)sqlite3_column_int64(st, 3)) + ").";
+        }
+        sqlite3_finalize(st);
+    } else {
+        st = nullptr;
+        const char* q2 = "SELECT e.title FROM item i JOIN item_extra e ON e.item_pid=i.item_pid ORDER BY i.rowid DESC LIMIT 3";
+        if (sqlite3_prepare_v2(db, q2, -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* title = sqlite3_column_text(st, 0);
+                std::string t = title ? (const char*)title : "";
+                for (char& c : t) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                s += " Newest: " + t + ".";
+            }
+            sqlite3_finalize(st);
+        }
+    }
+    sqlite3_close(db);
+    const size_t n = std::min(s.size(), out_len - 1);
+    std::memcpy(out, s.data(), n);
+    out[n] = 0;
+    return 0;
 }

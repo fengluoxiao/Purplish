@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <map>
@@ -48,6 +50,48 @@ std::string quote(const std::string& s) {
     return out;
 }
 
+uint32_t rotl32(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
+
+// SHA-1 of the artwork token: the Music library names an original by the hash split as "xx/<38 hex>".
+std::string sha1_hex(const std::string& s) {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    std::string msg = s;
+    const uint64_t bitlen = (uint64_t)msg.size() * 8;
+    msg.push_back((char)0x80);
+    while (msg.size() % 64 != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back((char)((bitlen >> (i * 8)) & 0xFF));
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t)(uint8_t)msg[off + i * 4] << 24) |
+                   ((uint32_t)(uint8_t)msg[off + i * 4 + 1] << 16) |
+                   ((uint32_t)(uint8_t)msg[off + i * 4 + 2] << 8) |
+                   (uint32_t)(uint8_t)msg[off + i * 4 + 3];
+        }
+        for (int i = 16; i < 80; ++i) w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            uint32_t temp = rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rotl32(b, 30); b = a; a = temp;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    char out[41];
+    for (int i = 0; i < 5; ++i) std::snprintf(out + i * 8, 9, "%08x", h[i]);
+    out[40] = 0;
+    return std::string(out, 40);
+}
+
+std::string artwork_relative_path(const std::string& token) {
+    const std::string h = sha1_hex(token);
+    return h.substr(0, 2) + "/" + h.substr(2);
+}
+
 std::vector<Column> columns(sqlite3* db, const std::string& table) {
     std::vector<Column> out;
     std::string sql = "PRAGMA table_info(" + quote(table) + ")";
@@ -88,7 +132,7 @@ bool table_exists(sqlite3* db, const std::string& table) {
 // its default. Unknown NOT NULL columns without a default get the type's empty value, so a newer iOS schema with
 // extra columns still accepts the row.
 bool insert_row(sqlite3* db, const std::string& table, const std::vector<Column>& cols,
-                const std::map<std::string, Value>& known, std::string& error) {
+                const std::map<std::string, Value>& known, std::string& error, bool replace = false) {
     std::vector<std::pair<Column, Value>> use;
     for (const Column& c : cols) {
         auto it = known.find(c.name);
@@ -113,7 +157,7 @@ bool insert_row(sqlite3* db, const std::string& table, const std::vector<Column>
     }
     if (use.empty()) return true;
 
-    std::string sql = "INSERT INTO " + quote(table) + " (";
+    std::string sql = (replace ? "INSERT OR REPLACE INTO " : "INSERT INTO ") + quote(table) + " (";
     for (size_t i = 0; i < use.size(); ++i) {
         if (i) sql += ",";
         sql += quote(use[i].first.name);
@@ -290,7 +334,8 @@ bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, 
 
 }  // namespace
 
-bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error) {
+bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error,
+                   std::vector<ArtworkCopy>* artwork_out) {
     sqlite3* db = nullptr;
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         error = db ? sqlite3_errmsg(db) : "cannot open the music library";
@@ -324,6 +369,19 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
     std::vector<Column> search_cols;
     bool search_exists = table_exists(db, "item_search");
     if (search_exists) search_cols = columns(db, "item_search");
+    std::vector<Column> playback_cols;
+    const bool playback_exists = table_exists(db, "item_playback");
+    if (playback_exists) playback_cols = columns(db, "item_playback");
+    std::vector<Column> store_cols;
+    const bool store_exists = table_exists(db, "item_store");
+    if (store_exists) store_cols = columns(db, "item_store");
+    std::vector<Column> art_cols, art_token_cols, best_art_cols;
+    const bool art_exists = table_exists(db, "artwork");
+    const bool art_token_exists = table_exists(db, "artwork_token");
+    const bool best_art_exists = table_exists(db, "best_artwork_token");
+    if (art_exists) art_cols = columns(db, "artwork");
+    if (art_token_exists) art_token_cols = columns(db, "artwork_token");
+    if (best_art_exists) best_art_cols = columns(db, "best_artwork_token");
 
     NamedTable artists, album_artists, albums, genres;
     artists.table = "item_artist"; artists.id_col = "item_artist_pid"; artists.name_col = "item_artist";
@@ -364,10 +422,172 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         return true;
     };
 
+        long long next_art = 100;
+    if (art_exists || art_token_exists) {
+        sqlite3_stmt* st = nullptr;
+        const char* qs[] = {
+            "SELECT artwork_token FROM artwork WHERE artwork_source_type=300",
+            "SELECT artwork_token FROM artwork_token WHERE artwork_source_type=300"
+        };
+        for (const char* q : qs) {
+            if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) != SQLITE_OK) continue;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* t = sqlite3_column_text(st, 0);
+                if (!t) continue;
+                char* end = nullptr;
+                const unsigned long long v = std::strtoull((const char*)t, &end, 10);
+                if (end && *end == 0 && v > 0 && v <= 0xffffffffULL && (long long)v >= next_art) next_art = (long long)v + 1;
+            }
+            sqlite3_finalize(st);
+            st = nullptr;
+        }
+    }
+
+    auto add_item_store = [&](long long ipid) -> bool {
+        if (!store_exists) return true;
+        std::map<std::string, Value> sv;
+        sv["item_pid"] = Value::integer(ipid);
+        sv["sync_id"] = Value::integer(ipid);
+        sv["sync_in_my_library"] = Value::integer(1);
+        sv["sync_redownload_params"] = Value::text("local");
+        sv["cloud_in_my_library"] = Value::integer(0);
+        sv["playback_endpoint_type"] = Value::integer(0);
+        if (!insert_row(db, "item_store", store_cols, sv, error)) return false;
+        // The item_store triggers set these on iOS 9; write them explicitly for schemas without the trigger.
+        if (has_column(item_cols, "in_my_library")) {
+            if (sqlite3_exec(db, ("UPDATE item SET in_my_library=1 WHERE item_pid=" + std::to_string(ipid)).c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+                error = sqlite3_errmsg(db);
+                return false;
+            }
+        }
+        if (has_column(item_cols, "remote_location_id")) {
+            if (sqlite3_exec(db, ("UPDATE item SET remote_location_id=10 WHERE item_pid=" + std::to_string(ipid)).c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+                error = sqlite3_errmsg(db);
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto add_item_playback = [&](long long ipid, const std::string& ext) -> bool {
+        if (!playback_exists) return true;
+        std::map<std::string, Value> pv;
+        pv["item_pid"] = Value::integer(ipid);
+        pv["audio_format"] = Value::integer(ext == "mp3" ? 301 : 0);
+        pv["bit_rate"] = Value::integer(0);
+        pv["sample_rate"] = Value::real(44100.0);
+        pv["duration"] = Value::integer(0);
+        pv["data_kind"] = Value::integer(0);
+        return insert_row(db, "item_playback", playback_cols, pv, error);
+    };
+
+    auto add_artwork = [&](long long ipid, long long album_pid, const std::string& host_path,
+                           long long* track_id_out, long long* album_id_out) -> bool {
+        if (track_id_out) *track_id_out = 0;
+        if (album_id_out) *album_id_out = 0;
+        if (host_path.empty() || !art_exists || !art_token_exists) return true;
+        if (next_art <= 0 || next_art > 0xffffffffLL) next_art = 100;
+        const long long track_id = next_art++;
+        long long album_id = next_art++;
+        if (album_id > 0xffffffffLL) {
+            next_art = 100;
+            album_id = next_art++;
+        }
+        const std::string track_token = std::to_string(track_id);
+        const std::string album_token = std::to_string(album_id);
+        if (track_id_out) *track_id_out = track_id;
+        if (album_id_out) *album_id_out = album_id;
+        const std::string track_rel = artwork_relative_path(track_token);
+        const std::string album_rel = artwork_relative_path(album_token);
+        std::map<std::string, Value> av;
+        av["artwork_token"] = Value::text(track_token);
+        av["artwork_source_type"] = Value::integer(300);
+        av["relative_path"] = Value::text(track_rel);
+        av["artwork_type"] = Value::integer(1);
+        if (!insert_row(db, "artwork", art_cols, av, error, true)) return false;
+        av["artwork_token"] = Value::text(album_token);
+        av["relative_path"] = Value::text(album_rel);
+        av["artwork_type"] = Value::integer(6);
+        if (!insert_row(db, "artwork", art_cols, av, error, true)) return false;
+        std::map<std::string, Value> tv;
+        tv["artwork_token"] = Value::text(track_token);
+        tv["artwork_source_type"] = Value::integer(300);
+        tv["artwork_type"] = Value::integer(1);
+        tv["entity_pid"] = Value::integer(ipid);
+        tv["entity_type"] = Value::integer(0);
+        if (!insert_row(db, "artwork_token", art_token_cols, tv, error, true)) return false;
+        tv["artwork_token"] = Value::text(album_token);
+        tv["artwork_type"] = Value::integer(6);
+        tv["entity_pid"] = Value::integer(album_pid);
+        tv["entity_type"] = Value::integer(4);
+        if (!insert_row(db, "artwork_token", art_token_cols, tv, error, true)) return false;
+        if (best_art_exists) {
+            std::map<std::string, Value> bv;
+            bv["entity_pid"] = Value::integer(ipid);
+            bv["entity_type"] = Value::integer(0);
+            bv["artwork_type"] = Value::integer(1);
+            bv["available_artwork_token"] = Value::text(track_token);
+            bv["fetchable_artwork_token"] = Value::text(track_token);
+            bv["fetchable_artwork_source_type"] = Value::integer(300);
+            if (!insert_row(db, "best_artwork_token", best_art_cols, bv, error, true)) return false;
+            bv["entity_pid"] = Value::integer(album_pid);
+            bv["entity_type"] = Value::integer(4);
+            bv["artwork_type"] = Value::integer(6);
+            bv["available_artwork_token"] = Value::text(album_token);
+            bv["fetchable_artwork_token"] = Value::text(album_token);
+            if (!insert_row(db, "best_artwork_token", best_art_cols, bv, error, true)) return false;
+        }
+        if (artwork_out) {
+            artwork_out->push_back({host_path, track_rel});
+            artwork_out->push_back({host_path, album_rel});
+        }
+        return true;
+    };
+
+    bool ok = true;
+
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
         error = sqlite3_errmsg(db);
         return false;
     }
+
+    // Existing local items written before item_store existed are not in "My Music" (in_my_library = 0). Add the
+    // local-sync store row so iOS 9's trigger marks them as library items, and give them the audio side row too.
+    if (store_exists && has_column(item_cols, "in_my_library") && has_column(item_cols, "remote_location_id")) {
+        sqlite3_stmt* st = nullptr;
+        const char* q = "SELECT i.item_pid FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
+                        "LEFT JOIN item_store s ON s.item_pid=i.item_pid "
+                        "WHERE s.item_pid IS NULL AND i.media_type=8 AND e.location<>'' AND i.remote_location_id=0 AND i.in_my_library=0";
+        if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
+            std::vector<long long> ids;
+            while (sqlite3_step(st) == SQLITE_ROW) ids.push_back(sqlite3_column_int64(st, 0));
+            sqlite3_finalize(st);
+            for (long long id : ids) {
+                if (!add_item_store(id)) { ok = false; break; }
+            }
+        }
+    }
+    if (ok && playback_exists) {
+        sqlite3_stmt* st = nullptr;
+        const char* q = "SELECT i.item_pid, e.location FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
+                        "LEFT JOIN item_playback p ON p.item_pid=i.item_pid "
+                        "WHERE p.item_pid IS NULL AND i.media_type=8 AND e.location<>''";
+        if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
+            std::vector<std::pair<long long, std::string>> rows;
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                const unsigned char* loc = sqlite3_column_text(st, 1);
+                rows.push_back({sqlite3_column_int64(st, 0), loc ? (const char*)loc : ""});
+            }
+            sqlite3_finalize(st);
+            for (const auto& r : rows) {
+                std::string ext;
+                const size_t dot = r.second.rfind('.');
+                if (dot != std::string::npos) ext = lower(r.second.substr(dot + 1));
+                if (!add_item_playback(r.first, ext)) { ok = false; break; }
+            }
+        }
+    }
+
 
     // New names take the next sort_map orders. Give them alphabetical ones so a fresh library lists in order.
     std::vector<Track> ordered = tracks;
@@ -379,7 +599,6 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         return lower(a.album) < lower(b.album);
     });
 
-    bool ok = true;
     for (const Track& t : ordered) {
         const std::string title = t.title.empty() ? "Unknown Title" : t.title;
         const std::string artist = t.artist.empty() ? "Unknown Artist" : t.artist;
@@ -486,6 +705,21 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         ev["store_item_id"] = Value::integer(0);
         ev["year"] = Value::integer(t.year);
         if (!insert_row(db, "item_extra", extra_cols, ev, error)) { ok = false; break; }
+
+        if (!add_item_store(ipid)) { ok = false; break; }
+        if (!add_item_playback(ipid, t.extension)) { ok = false; break; }
+        long long art_track = 0, art_album = 0;
+        if (!add_artwork(ipid, album_pid, t.artwork_path, &art_track, &art_album)) { ok = false; break; }
+        if (art_track > 0 && has_column(extra_cols, "artwork_cache_id")) {
+            const std::string sql = "UPDATE item_extra SET artwork_cache_id=" + std::to_string(art_track) +
+                                    " WHERE item_pid=" + std::to_string(ipid);
+            if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) { error = sqlite3_errmsg(db); ok = false; break; }
+        }
+        if (art_album > 0 && has_column(albums.cols, "artwork_cache_id")) {
+            const std::string sql = "UPDATE album SET artwork_cache_id=" + std::to_string(art_album) +
+                                    " WHERE album_pid=" + std::to_string(album_pid);
+            if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) { error = sqlite3_errmsg(db); ok = false; break; }
+        }
 
         if (stats_exists) {
             std::map<std::string, Value> sv;

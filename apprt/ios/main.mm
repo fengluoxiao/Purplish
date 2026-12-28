@@ -718,8 +718,8 @@ static void seed_fullscreen(const std::string& ov, bool on) {
 }
 
 // Music import helper for iOS 7-10: 32-bit guests use the armv7 appinstalld in music-only mode; 64-bit guests use
-// the native arm64 musicimportd. The host's hot music import drops songs + metadata into Purplish/music-inbox. Only
-// the syslogd wrapper starts the helper (one path: two start paths raced and could queue a song twice).
+// the native arm64 musicimportd. The host's hot import asks the helper to stop medialibraryd/Music, writes the
+// library itself, then lets the helper reload medialibraryd. Only the syslogd wrapper starts the helper.
 static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     const bool is64 = ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd");
     std::string inst = guest_resource(is64 ? @"musicimportd-arm64" : @"appinstalld");
@@ -756,6 +756,11 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/musicimportd.pid").c_str());
     unlink((m + "/music-status").c_str());
+    unlink((m + "/music-helper-ready").c_str());
+    unlink((m + "/music-import-request").c_str());
+    unlink((m + "/music-import-ready").c_str());
+    unlink((m + "/music-import-done").c_str());
+    unlink((m + "/music-import-error").c_str());
     if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
     // One startup path only. Delete an older build's LaunchDaemon plist and the other architecture's helper so
     // neither can start a second instance (which used to import the same song twice).

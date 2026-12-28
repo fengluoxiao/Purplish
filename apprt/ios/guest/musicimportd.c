@@ -1,8 +1,9 @@
-// musicimportd: the native arm64 music-only helper for iOS 7-10 64-bit guests. It watches
-// /private/var/mobile/Media/Purplish/music-inbox for <song> + <song>.meta (written by the host's Import Music)
-// and queues each song with StoreServices' SSDownloadQueue as a "song" SSDownload; itunesstored imports the local
-// file into the running Music library. It is a small standalone daemon (no IPA/MobileInstallation code, no
-// architecture-specific stat/proc layouts), started at boot by syslogd-wrap-arm64 and/or a LaunchDaemon plist.
+#include "musiccoord.h"
+
+// musicimportd: the native arm64 music-only helper for iOS 7-10 64-bit guests. It coordinates the running import:
+// the host writes MediaLibrary.sqlitedb while this helper briefly stops medialibraryd/Music, then the helper reloads
+// medialibraryd. The older StoreServices queue code below is no longer called on iOS 7+ (iOS 5/6 use the armv7
+// appinstalld helper's own copy). It is a small standalone daemon, started at boot by syslogd-wrap-arm64.
 // Built by apprt/ios/guest/build.sh for arm64; signed with appinstalld.entitlements (itunesstored.private).
 typedef const void* CFTypeRef; typedef CFTypeRef CFStringRef, CFDictionaryRef, CFAllocatorRef, CFNumberRef;
 typedef struct DIR DIR;
@@ -11,7 +12,7 @@ int open(const char*, int, ...); int close(int); long read(int, void*, unsigned 
 int rename(const char*, const char*); int unlink(const char*); int mkdir(const char*, unsigned short); int chmod(const char*, unsigned short);
 DIR* opendir(const char*); struct dirent* readdir(DIR*); int closedir(DIR*);
 unsigned long strlen(const char*); int strcmp(const char*, const char*); int memcmp(const void*, const void*, unsigned long);
-char* strchr(const char*, int); void* memset(void*, int, unsigned long);
+char* strchr(const char*, int); char* strrchr(const char*, int); char* strstr(const char*, const char*); void* memset(void*, int, unsigned long);
 int snprintf(char*, unsigned long, const char*, ...); int usleep(unsigned); int getpid(void); int kill(int, int);
 void* dlopen(const char*, int); void* dlsym(void*, const char*);
 void* objc_getClass(const char*); void* sel_registerName(const char*); void* objc_msgSend(void*, void*, ...);
@@ -25,8 +26,12 @@ void* objc_getClass(const char*); void* sel_registerName(const char*); void* obj
 
 static CFStringRef (*mkstr)(CFAllocatorRef, const char*, unsigned);
 static void* g_song_queue;
+static void* g_current_download;   // the SSDownload being monitored (one song at a time)
+static char g_current_name[256];
+static int g_poll_ticks, g_done_ticks, g_seen_in_queue;
 static void* msg0(void* o, const char* sel) { return ((void* (*)(void*, void*))objc_msgSend)(o, sel_registerName(sel)); }
 static void* msg1(void* o, const char* sel, const void* a) { return ((void* (*)(void*, void*, const void*))objc_msgSend)(o, sel_registerName(sel), a); }
+static void* msg2(void* o, const char* sel, const void* a, const void* b) { return ((void* (*)(void*, void*, const void*, const void*))objc_msgSend)(o, sel_registerName(sel), a, b); }
 
 // <state>\t<file>\t<detail>; music-log keeps every line for the host's diagnostics.
 static void put_music_status(const char* state, const char* name, const char* detail) {
@@ -36,6 +41,10 @@ static void put_music_status(const char* state, const char* name, const char* de
     if (fd >= 0) { write(fd, b, (unsigned long)n); close(fd); chmod(DIRP "/music-status.tmp", 0644); rename(DIRP "/music-status.tmp", DIRP "/music-status"); }
     fd = open(DIRP "/music-log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) { write(fd, b, (unsigned long)n); close(fd); }
+}
+static void put_music_log(const char* line) {
+    int fd = open(DIRP "/music-log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { write(fd, line, strlen(line)); write(fd, "\n", 1); close(fd); }
 }
 static int ends_with(const char* s, const char* suf) {
     unsigned long a = strlen(s), b = strlen(suf);
@@ -261,10 +270,6 @@ int main(void) {
     mkdir(DIRP, 0755); mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
     // One helper per boot (the syslogd wrapper starts it).
     if (!claim_pid(DIRP "/musicimportd.pid")) return 0;
-    void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
-    mkstr = cf ? dlsym(cf, "CFStringCreateWithCString") : 0;
-    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
-    dlopen("/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices", 1);
-    usleep(3000000);   // let itunesstored come up before the first queue
-    for (;;) { music_poll(); usleep(250000); }
+    music_coord_init();
+    for (;;) { music_coord_poll(); usleep(250000); }
 }

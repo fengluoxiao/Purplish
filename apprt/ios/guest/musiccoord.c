@@ -1,0 +1,366 @@
+// Running-import coordinator for the iOS 7-10 music-only helpers (musicimportd on arm64, appinstalld in music-only
+// mode on armv7). It briefly stops medialibraryd/Music so the host can safely write MediaLibrary.sqlitedb, then
+// reloads medialibraryd. It also cancels the old failed StoreServices song downloads left by earlier builds.
+#include "musiccoord.h"
+
+typedef struct DIR DIR;
+struct dirent { unsigned long long d_ino, d_seekoff; unsigned short d_reclen, d_namlen; unsigned char d_type; char d_name[1024]; };
+int open(const char*, int, ...); int close(int); long read(int, void*, unsigned long); long write(int, const void*, unsigned long);
+int rename(const char*, const char*); int unlink(const char*); int mkdir(const char*, unsigned short); int chmod(const char*, unsigned short);
+DIR* opendir(const char*); struct dirent* readdir(DIR*); int closedir(DIR*);
+unsigned long strlen(const char*); int strcmp(const char*, const char*); int memcmp(const void*, const void*, unsigned long);
+char* strchr(const char*, int); char* strrchr(const char*, int); char* strstr(const char*, const char*);
+void* memset(void*, int, unsigned long);
+int snprintf(char*, unsigned long, const char*, ...); int usleep(unsigned); int getpid(void); int kill(int, int);
+int fork(void); int execv(const char*, char* const*); int waitpid(int, int*, int); void _exit(int);
+void* dlopen(const char*, int); void* dlsym(void*, const char*);
+void* objc_getClass(const char*); void* sel_registerName(const char*); void* objc_msgSend(void*, void*, ...);
+
+#define DIRP "/private/var/mobile/Media/Purplish"
+#define O_WRONLY 1
+#define O_CREAT 0x200
+#define O_TRUNC 0x400
+#define O_APPEND 8
+#define SIGTERM 15
+#define SIGKILL 9
+
+static void* mc_msg0(void* o, const char* sel) { return ((void* (*)(void*, void*))objc_msgSend)(o, sel_registerName(sel)); }
+static void* mc_msg1(void* o, const char* sel, const void* a) { return ((void* (*)(void*, void*, const void*))objc_msgSend)(o, sel_registerName(sel), a); }
+
+static int mc_exists(const char* path) { int fd = open(path, 0); if (fd < 0) return 0; close(fd); return 1; }
+
+static int mc_read_small(const char* path, char* out, long n) {
+    out[0] = 0;
+    int fd = open(path, 0);
+    if (fd < 0) return 0;
+    long r = read(fd, out, (unsigned long)(n - 1));
+    close(fd);
+    if (r <= 0) return 0;
+    out[r] = 0;
+    for (long i = 0; i < r; i++) if (out[i] == '\n' || out[i] == '\r') { out[i] = 0; break; }
+    return 1;
+}
+
+static int mc_write_atomic(const char* path, const char* text) {
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    long n = (long)strlen(text);
+    long w = write(fd, text, (unsigned long)n);
+    close(fd);
+    if (w != n) { unlink(tmp); return 0; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return 0; }
+    return 1;
+}
+
+static void mc_log(const char* line) {
+    int fd = open(DIRP "/music-log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { write(fd, line, strlen(line)); write(fd, "\n", 1); close(fd); }
+}
+
+static void mc_status(const char* state, const char* name, const char* detail) {
+    char b[900];
+    int n = snprintf(b, sizeof b, "%s\t%s\t%s\n", state, name, detail);
+    int fd = open(DIRP "/music-status.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { write(fd, b, (unsigned long)n); close(fd); chmod(DIRP "/music-status.tmp", 0644); rename(DIRP "/music-status.tmp", DIRP "/music-status"); }
+    fd = open(DIRP "/music-log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) { write(fd, b, (unsigned long)n); close(fd); }
+}
+
+// ---- old StoreServices song downloads (from builds that used the download queue) ----
+static void* mc_ensure_queue(void) {
+    static void* q;
+    if (q) return q;
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
+    void* ss = dlopen("/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices", 1);
+    if (!ss) return 0;
+    void* c_q = objc_getClass("SSDownloadQueue");
+    if (!c_q) return 0;
+    void* kinds = ((void* (*)(void*, void*))objc_msgSend)(c_q, sel_registerName("mediaDownloadKinds"));
+    if (!kinds) return 0;
+    void* alloc = ((void* (*)(void*, void*))objc_msgSend)(c_q, sel_registerName("alloc"));
+    q = ((void* (*)(void*, void*, void*))objc_msgSend)(alloc, sel_registerName("initWithDownloadKinds:"), kinds);
+    return q;
+}
+
+static void mc_cancel_old_downloads(void) {
+    void* q = mc_ensure_queue();
+    if (!q) { mc_log("music cleanup: StoreServices unavailable"); return; }
+    void* pool = 0;
+    void* c_pool = objc_getClass("NSAutoreleasePool");
+    if (c_pool) pool = mc_msg0(mc_msg0(c_pool, "alloc"), "init");
+    void* arr = mc_msg0(q, "downloads");
+    int total = 0, cancelled = 0;
+    if (arr) {
+        unsigned long n = ((unsigned long (*)(void*, void*))objc_msgSend)(arr, sel_registerName("count"));
+        total = (int)n;
+        for (unsigned long i = 0; i < n; i++) {
+            void* d = ((void* (*)(void*, void*, unsigned long))objc_msgSend)(arr, sel_registerName("objectAtIndex:"), i);
+            if (!d) continue;
+            void* md = mc_msg0(d, "metadata");
+            int ours = 0;
+            if (md) {
+                void* cp = mc_msg0(md, "copyright");
+                if (cp) {
+                    const char* cs = ((const char* (*)(void*, void*))objc_msgSend)(cp, sel_registerName("UTF8String"));
+                    if (cs && strcmp(cs, "Added with Purplish") == 0) ours = 1;
+                }
+                if (!ours) {
+                    void* u = mc_msg0(md, "primaryAssetURL");
+                    if (u) {
+                        void* us = mc_msg0(u, "absoluteString");
+                        if (us) {
+                            const char* s = ((const char* (*)(void*, void*))objc_msgSend)(us, sel_registerName("UTF8String"));
+                            if (s && strstr(s, "/music/")) ours = 1;
+                        }
+                    }
+                }
+            }
+            if (ours) {
+                if (((int (*)(void*, void*, void*))objc_msgSend)(q, sel_registerName("cancelDownload:"), d) & 0xff) cancelled++;
+            }
+        }
+    }
+    char line[200];
+    snprintf(line, sizeof line, "music cleanup: %d pending downloads, cancelled %d", total, cancelled);
+    mc_log(line);
+    if (pool) ((void (*)(void*, void*))objc_msgSend)(pool, sel_registerName("drain"));
+}
+
+// ---- process lookup (libproc first, then sysctl with the XNU 3248 kinfo_proc offsets) ----
+static int mc_libproc_pid(const char* name) {
+    void* lp = dlopen("/usr/lib/libproc.dylib", 1);
+    if (!lp) return 0;
+    int (*listall)(void*, int) = (int (*)(void*, int))dlsym(lp, "proc_listallpids");
+    int (*pname)(int, void*, unsigned) = (int (*)(int, void*, unsigned))dlsym(lp, "proc_name");
+    if (!listall || !pname) return 0;
+    int n = listall(0, 0);
+    if (n <= 0) return 0;
+    int pids[2048];
+    int m = listall(pids, (int)sizeof pids);
+    if (m <= 0) return 0;
+    for (int i = 0; i < m; i++) {
+        char b[64];
+        if (pname(pids[i], b, sizeof b) > 0 && strcmp(b, name) == 0) return pids[i];
+    }
+    return 0;
+}
+
+static int mc_sysctl_pid(const char* name) {
+    static int (*sc)(int*, unsigned, void*, unsigned long*, void*, unsigned long);
+    static unsigned char buf[512 * 1024];
+    if (!sc) { void* ls = dlopen("/usr/lib/libSystem.B.dylib", 1); sc = ls ? (int (*)(int*, unsigned, void*, unsigned long*, void*, unsigned long))dlsym(ls, "sysctl") : 0; }
+    if (!sc) return -1;
+    int mib[3] = {1, 14, 0};
+    unsigned long n = sizeof buf;
+    if (sc(mib, 3, buf, &n, 0, 0) != 0) return -1;
+    const unsigned long l = strlen(name);
+#if defined(__arm64__)
+    const unsigned long delta = 203;
+#else
+    const unsigned long delta = 139;
+#endif
+    for (unsigned long o = 0; o + l + 1 <= n; o++) {
+        if (buf[o] == (unsigned char)name[0] && memcmp(buf + o, name, l) == 0 && buf[o + l] == 0) {
+            int pad = 1;
+            for (unsigned long k = 1; k < 17 - l && o + l + k < n; k++) if (buf[o + l + k] != 0) { pad = 0; break; }
+            if (!pad) continue;
+            if (o >= delta) {
+                int pid = *(int*)(buf + o - delta);
+                if (pid > 0 && pid < 1000000) return pid;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mc_pid_of(const char* name) {
+    int p = mc_libproc_pid(name);
+    if (p > 0) return p;
+    return mc_sysctl_pid(name);
+}
+
+static int mc_killall(const char* name, int sig) {
+    static int (*ka)(const char*, int);
+    static int tried;
+    if (!tried) { tried = 1; void* ls = dlopen("/usr/lib/libSystem.B.dylib", 1); ka = ls ? (int (*)(const char*, int))dlsym(ls, "killall") : 0; }
+    if (ka) return ka(name, sig);
+    int pid = mc_pid_of(name);
+    if (pid > 0) return kill(pid, sig);
+    return 0;
+}
+
+// ---- launchctl ----
+static int mc_find_plist(char* out, unsigned long n) {
+    const char* known[] = {
+        "/System/Library/LaunchDaemons/com.apple.medialibraryd.plist",
+        "/Library/LaunchDaemons/com.apple.medialibraryd.plist",
+        "/System/Library/LaunchDaemons/com.apple.MusicLibrary.plist",
+        0
+    };
+    for (int i = 0; known[i]; i++) if (mc_exists(known[i])) { snprintf(out, n, "%s", known[i]); return 1; }
+    DIR* d = opendir("/System/Library/LaunchDaemons");
+    if (!d) return 0;
+    for (struct dirent* e; (e = readdir(d));) {
+        unsigned long l = strlen(e->d_name);
+        if (l < 6 || strcmp(e->d_name + l - 6, ".plist") != 0) continue;
+        char path[600];
+        snprintf(path, sizeof path, "/System/Library/LaunchDaemons/%s", e->d_name);
+        int fd = open(path, 0);
+        if (fd < 0) continue;
+        char buf[4096];
+        long r = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (r <= 0) continue;
+        buf[r] = 0;
+        if (strstr(buf, "medialibraryd")) { snprintf(out, n, "%s", path); closedir(d); return 1; }
+    }
+    closedir(d);
+    return 0;
+}
+
+static int mc_launchctl(const char* action, const char* arg) {
+    const char* paths[] = {"/bin/launchctl", "/sbin/launchctl", "/usr/bin/launchctl", 0};
+    const char* bin = 0;
+    for (int i = 0; paths[i]; i++) if (mc_exists(paths[i])) { bin = paths[i]; break; }
+    if (!bin) return -1;
+    int pid = fork();
+    if (pid == 0) {
+        char* a[] = {(char*)bin, (char*)action, (char*)arg, 0};
+        execv(bin, a);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    int st = -1;
+    waitpid(pid, &st, 0);
+    return st;
+}
+
+static int mc_stop_services(char* plist, unsigned long plist_n) {
+    const int found = mc_find_plist(plist, plist_n);
+    char line[700];
+    if (found) {
+        int rc = mc_launchctl("unload", plist);
+        snprintf(line, sizeof line, "stop: unload %s -> %d", plist, rc);
+        mc_log(line);
+        if (rc != 0) {
+            int rc2 = mc_launchctl("remove", "com.apple.medialibraryd");
+            snprintf(line, sizeof line, "stop: remove com.apple.medialibraryd -> %d", rc2);
+            mc_log(line);
+        }
+    } else {
+        mc_log("stop: medialibraryd plist not found");
+    }
+    for (int i = 0; i < 10; i++) {
+        int pid = mc_pid_of("medialibraryd");
+        if (pid == 0) break;
+        if (pid < 0) {
+            mc_log("stop: cannot tell whether medialibraryd is running");
+            return 0;
+        }
+        if (i == 0) mc_killall("medialibraryd", SIGTERM);
+        else if (i == 5) mc_killall("medialibraryd", SIGKILL);
+        usleep(300000);
+    }
+    const int pid = mc_pid_of("medialibraryd");
+    if (pid != 0) {
+        snprintf(line, sizeof line, "stop: medialibraryd still running pid %d", pid);
+        mc_log(line);
+        return 0;
+    }
+    mc_killall("Music", SIGTERM);
+    mc_killall("Music~iphone", SIGTERM);
+    mc_log("stop: medialibraryd stopped; Music asked to quit");
+    return 1;
+}
+
+static void mc_start_services(const char* plist, int found) {
+    char line[700];
+    if (found) {
+        int rc = mc_launchctl("load", plist);
+        snprintf(line, sizeof line, "start: load %s -> %d", plist, rc);
+        mc_log(line);
+        for (int i = 0; i < 20; i++) { if (mc_pid_of("medialibraryd") > 0) break; usleep(200000); }
+        if (mc_pid_of("medialibraryd") <= 0) {
+            int rc2 = mc_launchctl("start", "com.apple.medialibraryd");
+            snprintf(line, sizeof line, "start: start com.apple.medialibraryd -> %d", rc2);
+            mc_log(line);
+        }
+    } else {
+        int rc = mc_launchctl("start", "com.apple.medialibraryd");
+        snprintf(line, sizeof line, "start: start com.apple.medialibraryd -> %d", rc);
+        mc_log(line);
+    }
+    mc_killall("Music", SIGTERM);
+    mc_killall("Music~iphone", SIGTERM);
+    mc_log("start: medialibraryd requested; Music will reload on next open");
+}
+
+static void mc_handle_request(const char* id) {
+    char plist[600];
+    plist[0] = 0;
+    mc_status("stopping", id, "preparing the Music library");
+    if (!mc_stop_services(plist, sizeof plist)) {
+        mc_write_atomic(DIRP "/music-import-error", id);
+        mc_status("failed", id, "could not stop medialibraryd");
+        unlink(DIRP "/music-import-request");
+        return;
+    }
+    mc_write_atomic(DIRP "/music-import-ready", id);
+    mc_status("importing", id, "writing the Music library");
+    int done = 0;
+    for (int i = 0; i < 1200; i++) {   // 120 s
+        char did[128];
+        if (mc_read_small(DIRP "/music-import-done", did, sizeof did) && strcmp(did, id) == 0) { done = 1; break; }
+        if (!mc_exists(DIRP "/music-import-request")) break;
+        usleep(100000);
+    }
+    mc_start_services(plist, plist[0] != 0);
+    if (done) mc_status("done", id, "Music library updated; open Music");
+    else mc_status("failed", id, "the host did not finish the import");
+    unlink(DIRP "/music-import-request");
+    unlink(DIRP "/music-import-ready");
+    unlink(DIRP "/music-import-done");
+    unlink(DIRP "/music-import-error");
+}
+
+void music_coord_init(void) {
+    mkdir(DIRP, 0755);
+    mkdir(DIRP "/music-inbox", 0777);
+    mkdir(DIRP "/music-work", 0755);
+    unlink(DIRP "/music-import-request");
+    unlink(DIRP "/music-import-ready");
+    unlink(DIRP "/music-import-done");
+    unlink(DIRP "/music-import-error");
+    unlink(DIRP "/music-helper-ready");
+    DIR* d = opendir(DIRP "/music-inbox");
+    if (d) {
+        for (struct dirent* e; (e = readdir(d));) {
+            if (e->d_name[0] == '.') continue;
+            char p[600];
+            snprintf(p, sizeof p, DIRP "/music-inbox/%s", e->d_name);
+            unlink(p);
+        }
+        closedir(d);
+    }
+    char b[32];
+    snprintf(b, sizeof b, "%d\n", getpid());
+    mc_write_atomic(DIRP "/music-helper-ready", b);
+    mc_status("ready", "", "music helper ready");
+}
+
+void music_coord_poll(void) {
+    static int idle_ticks;
+    char id[128];
+    if (mc_read_small(DIRP "/music-import-request", id, sizeof id) && id[0]) {
+        mc_handle_request(id);
+        idle_ticks = 0;
+        return;
+    }
+    // itunesstored may not be ready when the helper starts; retry the old-download cleanup once after ~10 s.
+    if (idle_ticks >= 0 && ++idle_ticks >= 40) {
+        mc_cancel_old_downloads();
+        idle_ticks = -1;
+    }
+}
