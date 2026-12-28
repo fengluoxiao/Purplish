@@ -107,7 +107,9 @@ extern "C" int purplish_music_queue(const char* root, const char* overlay, const
     const std::string inbox = purplish + "/music-inbox";
     std::string pid;
     int e = 0;
-    if (!read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e)) {
+    bool helper = read_guest(root, overlay, purplish + "/appinstalld.pid", pid, e);
+    if (!helper && e != ENXIO) { e = 0; helper = read_guest(root, overlay, purplish + "/musicimportd.pid", pid, e); }
+    if (!helper) {
         if (e == ENXIO) {
             rep.line("This iOS has not been started yet. Start it, wait for it to finish booting, then import music.");
             return -ENXIO;

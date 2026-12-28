@@ -28,6 +28,22 @@ for t in appinstalld syslogd-wrap; do
     "$o6/$t.o" "$o6/start.o" -L"$here" -lSystem -lobjc -Wl,-e,start -o "$out/$t.armv6"
   python3 "$here/armv6fix.py" bin "$out/$t.armv6"
 done
+# iOS 7+ arm64: the native 64-bit music helper and a 64-bit syslogd wrapper that starts it at boot. The wrapper
+# replaces /usr/sbin/syslogd (real one at syslogd.real) and execs /usr/local/bin/musicimportd in a child.
+o64=$(mktemp -d)
+sed -e 's/armv7-ios/arm64-ios/g' -e 's/symbols: \[ dyld_stub_binder,/symbols: [ dyld_stub_binder, _bzero, ___udivti3,/' \
+  "$here/libSystem.tbd" > "$o64/libSystem.tbd"
+sed -e 's/armv7-ios/arm64-ios/g' "$here/libobjc.tbd" > "$o64/libobjc.tbd"
+xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fno-stack-protector \
+  -DWRAP_CHILD='"/usr/local/bin/musicimportd"' "$here/syslogd-wrap.c" "$here/start64.s" \
+  -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/syslogd-wrap-arm64"
+xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fno-stack-protector \
+  "$here/musicimportd.c" "$here/start64.s" -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/musicimportd-arm64"
+rm -rf "$o64"
+ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-arm64"
+ldid -S "$out/syslogd-wrap-arm64"
+
+
 # jbme.armv6.dylib: JailbreakMe 2.0 on iOS 3.1.x (armv6 boards too; see jbme.c), linked the same way.
 xcrun -sdk iphoneos clang -target armv6-apple-ios3.0 -isysroot /dev/null -mno-thumb -ffixed-r9 -O1 -w -fno-stack-protector \
   -c "$here/jbme.c" -o "$o6/jbme.o"

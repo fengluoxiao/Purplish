@@ -5,13 +5,16 @@
 // (/Library/LaunchDaemons/com.saurik.Cydia.Startup.plist: firmware packages, uicache on first boot). Its plist can't
 // be loaded: iOS 6 launchctl only takes plists from the xpcd cache ("no plist was returned").
 int fork(void); int execv(const char*, char* const*); int open(const char*, int, ...); int close(int);
+#ifndef WRAP_CHILD
+#define WRAP_CHILD "/usr/local/bin/appinstalld"
+#endif
 int main(int argc, char** argv) {
     (void)argc;
     static char real[256]; int n = 0;
     while (argv[0][n] && n < 248) { real[n] = argv[0][n]; n++; }
     real[n++] = '.'; real[n++] = 'r'; real[n++] = 'e'; real[n++] = 'a'; real[n++] = 'l'; real[n] = 0;
     if (fork() == 0) {
-        char* a[] = { "/usr/local/bin/appinstalld", 0 };
+        char* a[] = { WRAP_CHILD, 0 };
         execv(a[0], a);
         return 1;
     }

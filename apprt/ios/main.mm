@@ -717,12 +717,15 @@ static void seed_fullscreen(const std::string& ov, bool on) {
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
-// Music import helper for iOS 7-10: appinstalld runs in music-only mode (no IPA/MobileInstallation path); the host's
-// hot music import drops songs + metadata into Purplish/music-inbox. The helper is armv7; 64-bit guests run it
-// through iOS's 32-bit compatibility (as 64-bit iOS can run 32-bit apps).
+// Music import helper for iOS 7-10: 32-bit guests use the armv7 appinstalld in music-only mode; 64-bit guests use
+// the native arm64 musicimportd. The host's hot music import drops songs + metadata into Purplish/music-inbox. A
+// LaunchDaemon plist and the syslogd wrapper both start the helper; its pid file prevents duplicates.
 static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
-    std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
+    const bool is64 = ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd");
+    std::string inst = guest_resource(is64 ? @"musicimportd-arm64" : @"appinstalld");
+    std::string wrap = guest_resource(is64 ? @"syslogd-wrap-arm64" : @"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no music import helper in this build"); return false; }
+    const std::string helperPath = is64 ? "/usr/local/bin/musicimportd" : "/usr/local/bin/appinstalld";
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
     std::error_code ec;
     namespace fs = std::filesystem;
@@ -732,31 +735,36 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
         LOG("music helper: cannot copy %s (%s)", rootsl.c_str(), ec.message().c_str());
         return false;
     }
-    bool ok = fs::copy_file(inst, ov + "/usr/local/bin/appinstalld", fs::copy_options::overwrite_existing, ec) &&
+    bool ok = fs::copy_file(inst, ov + helperPath, fs::copy_options::overwrite_existing, ec) &&
               fs::copy_file(wrap, ov + "/usr/sbin/syslogd", fs::copy_options::overwrite_existing, ec);
     if (!ok) { LOG("music helper: seed failed (%s)", ec.message().c_str()); return false; }
-    for (auto p : {real, ov + "/usr/local/bin/appinstalld", ov + "/usr/sbin/syslogd"}) chmod(p.c_str(), 0755);
+    for (auto p : {real, ov + helperPath, ov + "/usr/sbin/syslogd"}) chmod(p.c_str(), 0755);
     std::string m = ov + kIpaMedia;
     fs::create_directories(m + "/music-inbox", ec);
     fs::create_directories(m + "/music-work", ec);
     unlink((m + "/appinstalld.pid").c_str());
+    unlink((m + "/musicimportd.pid").c_str());
     unlink((m + "/music-status").c_str());
     if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
     // iOS 7+ launchd reads job plists from the overlay; this starts the helper directly even when the syslogd
-    // wrapper is not run on that version. appinstalld's pid file keeps the two starts from duplicating.
+    // wrapper is not run on that version. The helper's pid file keeps the two starts from duplicating.
     std::string ld = ov + "/System/Library/LaunchDaemons";
     fs::create_directories(ld, ec);
-    static const char kPlist[] =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-        "<plist version=\"1.0\">\n<dict>\n"
-        "\t<key>Label</key>\n\t<string>com.purplish.music</string>\n"
-        "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/bin/appinstalld</string>\n\t</array>\n"
-        "\t<key>RunAtLoad</key>\n\t<true/>\n"
-        "\t<key>KeepAlive</key>\n\t<true/>\n"
-        "\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n"
-        "</dict>\n</plist>\n";
-    if (FILE* f = fopen((ld + "/com.purplish.music.plist").c_str(), "w")) { fwrite(kPlist, 1, sizeof kPlist - 1, f); fclose(f); }
+    if (FILE* f = fopen((ld + "/com.purplish.music.plist").c_str(), "w")) {
+        fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", f);
+        fputs("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n", f);
+        fputs("<plist version=\"1.0\">\n<dict>\n", f);
+        fputs("\t<key>Label</key>\n\t<string>com.purplish.music</string>\n", f);
+        fputs("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>", f);
+        fputs(helperPath.c_str(), f);
+        fputs("</string>\n\t</array>\n", f);
+        fputs("\t<key>RunAtLoad</key>\n\t<true/>\n", f);
+        fputs("\t<key>KeepAlive</key>\n\t<true/>\n", f);
+        fputs("\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n", f);
+        fputs("</dict>\n</plist>\n", f);
+        fclose(f);
+    }
+    LOG("music helper: %s", is64 ? "arm64 musicimportd" : "armv7 appinstalld");
     return true;
 }
 
