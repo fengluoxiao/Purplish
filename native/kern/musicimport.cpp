@@ -302,8 +302,11 @@ static int music_import_common(const char* root, const char* overlay, const char
     }
 
     const std::string f00 = home + "/iTunes_Control/Music/F00";
+    const std::string purplish = home + "/Purplish";
+    const std::string staging = purplish + "/music-work";
     std::vector<kern::musicdb::Track> metas;
     std::vector<std::string> copied;
+    std::vector<std::pair<std::string, std::string>> moves;
     for (int i = 0; i < count; ++i) {
         const PurplishMusicTrack& t = tracks[i];
         const std::string host = t.host_path ? t.host_path : "";
@@ -331,19 +334,22 @@ static int music_import_common(const char* root, const char* overlay, const char
             rep.line("Skipped " + label + ": only MP3 and M4A files can be added.");
             continue;
         }
-        int e = purplish_fs_mkdir(root, overlay, f00.c_str());
+        const std::string dir = hot ? staging : f00;
+        int e = purplish_fs_mkdir(root, overlay, dir.c_str());
         if (e != 0 && e != EEXIST) {
-            rep.line("Skipped " + label + ": the Music folder is not there yet (start iOS and open Music once).");
+            rep.line("Skipped " + label + ": the " + (hot ? "staging" : "Music") + " folder is not ready.");
             continue;
         }
         const std::string name = hex_name() + "." + ext;
-        const std::string guest = f00 + "/" + name;
+        const std::string final_guest = f00 + "/" + name;
+        const std::string guest = (hot ? staging : f00) + "/" + name;
         e = purplish_fs_import(root, overlay, host.c_str(), guest.c_str());
         if (e != 0) {
             rep.line("Skipped " + label + ": " + std::string(std::strerror(e)));
             continue;
         }
         copied.push_back(guest);
+        if (hot) moves.push_back({guest, final_guest});
 
         kern::musicdb::Track m;
         m.title = t.title ? t.title : "";
@@ -410,23 +416,44 @@ static int music_import_common(const char* root, const char* overlay, const char
         return -EIO;
     }
 
-    // The database rows point at the artwork originals; copy the JPEGs after the library is safely in place.
+    // The database rows point at the artwork originals. For a running import, stage the JPEGs and let the guest
+    // helper move them into the rootfs Artwork directory (the guest Vfs then sees the new directory entries).
     int artwork_failed = 0;
     const std::string artwork_root = home + "/iTunes_Control/iTunes/Artwork";
+    const std::string originals = artwork_root + "/Originals";
+    int art_stage_index = 0;
     for (const kern::musicdb::ArtworkCopy& a : artwork_copies) {
         if (a.host_path.empty() || a.relative_path.size() < 4) continue;
         std::error_code aec;
         if (!fs::is_regular_file(a.host_path, aec) || aec) { artwork_failed++; continue; }
-        const std::string originals = artwork_root + "/Originals";
-        const std::string sub = originals + "/" + a.relative_path.substr(0, 2);
-        bool dirs_ok = true;
-        for (const std::string& d : {artwork_root, originals, sub}) {
-            int r = purplish_fs_mkdir(root, overlay, d.c_str());
-            if (r != 0 && r != EEXIST) { dirs_ok = false; break; }
-        }
-        if (!dirs_ok) { artwork_failed++; continue; }
         const std::string dest = originals + "/" + a.relative_path;
-        if (purplish_fs_import(root, overlay, a.host_path.c_str(), dest.c_str()) != 0) artwork_failed++;
+        std::string copy_to = dest;
+        if (hot) {
+            copy_to = staging + "/artwork-" + std::to_string(art_stage_index++);
+        } else {
+            const std::string sub = originals + "/" + a.relative_path.substr(0, 2);
+            bool dirs_ok = true;
+            for (const std::string& d : {artwork_root, originals, sub}) {
+                int r = purplish_fs_mkdir(root, overlay, d.c_str());
+                if (r != 0 && r != EEXIST) { dirs_ok = false; break; }
+            }
+            if (!dirs_ok) { artwork_failed++; continue; }
+        }
+        if (purplish_fs_import(root, overlay, a.host_path.c_str(), copy_to.c_str()) != 0) { artwork_failed++; continue; }
+        if (hot) moves.push_back({copy_to, dest});
+    }
+
+    // The helper reads this manifest after the host signals done: it moves the staged audio/artwork into the final
+    // directories with guest syscalls, so the running guest's Vfs sees the new entries before medialibraryd starts.
+    if (hot && !moves.empty()) {
+        const std::string manifest = purplish + "/music-moves";
+        std::string body;
+        for (const auto& m : moves) body += m.first + "\t" + m.second + "\n";
+        int me = purplish_fs_write(root, overlay, manifest.c_str(), body.data(), body.size());
+        if (me != 0) {
+            artwork_failed++;
+            rep.line("Could not write the file move manifest: " + std::string(std::strerror(me)));
+        }
     }
 
     rep.line("Added " + std::to_string(metas.size()) + (metas.size() == 1 ? " song." : " songs."));
@@ -527,7 +554,8 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     const std::string done = purplish + "/music-import-done";
     const std::string errorf = purplish + "/music-import-error";
     const std::string status = purplish + "/music-status";
-    for (const std::string& p : {request, ready, done, errorf, status}) purplish_fs_remove(root, overlay, p.c_str());
+    const std::string moves_file = purplish + "/music-moves";
+    for (const std::string& p : {request, ready, done, errorf, status, moves_file}) purplish_fs_remove(root, overlay, p.c_str());
 
     const std::string id = hex_name();
     if (!write_guest_atomic(root, overlay, request, id + "\n")) {

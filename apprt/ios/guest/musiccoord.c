@@ -347,6 +347,51 @@ static void mc_generate_artwork(void) {
     if (pool) mc_msg0(pool, "drain");
 }
 
+static void mc_mkdirs(const char* path) {
+    char b[700];
+    snprintf(b, sizeof b, "%s", path);
+    for (char* p = b + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(b, 0755);
+            *p = '/';
+        }
+    }
+}
+
+// The host staged the audio and artwork under Purplish/music-work because files created directly in the rootfs Music
+// directory while the guest is running were not visible to medialibraryd. Move them with guest syscalls after the
+// host has written the database and before medialibraryd starts.
+static void mc_apply_moves(void) {
+    static char buf[256 * 1024];
+    int fd = open(DIRP "/music-moves", 0);
+    if (fd < 0) return;
+    long n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) { unlink(DIRP "/music-moves"); return; }
+    buf[n] = 0;
+    int ok = 0, failed = 0;
+    char* line = buf;
+    while (line && *line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char* tab = strchr(line, '\t');
+        if (tab) {
+            *tab = 0;
+            const char* staging = line;
+            const char* final = tab + 1;
+            mc_mkdirs(final);
+            if (rename(staging, final) == 0) ok++;
+            else failed++;
+        }
+        line = nl ? nl + 1 : 0;
+    }
+    char logline[160];
+    snprintf(logline, sizeof logline, "moves: %d ok, %d failed", ok, failed);
+    mc_log(logline);
+    unlink(DIRP "/music-moves");
+}
+
 static void mc_handle_request(const char* id) {
     char plist[600];
     plist[0] = 0;
@@ -366,6 +411,7 @@ static void mc_handle_request(const char* id) {
         if (!mc_exists(DIRP "/music-import-request")) break;
         usleep(100000);
     }
+    if (done) mc_apply_moves();
     mc_start_services(plist, plist[0] != 0);
     if (done) mc_generate_artwork();
     if (done) mc_status("done", id, "Music library updated; open Music");
@@ -385,6 +431,7 @@ void music_coord_init(void) {
     unlink(DIRP "/music-import-done");
     unlink(DIRP "/music-import-error");
     unlink(DIRP "/music-helper-ready");
+    unlink(DIRP "/music-moves");
     DIR* d = opendir(DIRP "/music-inbox");
     if (d) {
         for (struct dirent* e; (e = readdir(d));) {
@@ -394,6 +441,16 @@ void music_coord_init(void) {
             unlink(p);
         }
         closedir(d);
+    }
+    DIR* w = opendir(DIRP "/music-work");
+    if (w) {
+        for (struct dirent* e; (e = readdir(w));) {
+            if (e->d_name[0] == '.') continue;
+            char p[600];
+            snprintf(p, sizeof p, DIRP "/music-work/%s", e->d_name);
+            unlink(p);
+        }
+        closedir(w);
     }
     char b[32];
     snprintf(b, sizeof b, "%d\n", getpid());
