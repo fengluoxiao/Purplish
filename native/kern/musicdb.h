@@ -25,10 +25,16 @@ struct ArtworkCopy {
     std::string relative_path;   // below iTunes_Control/iTunes/Artwork/Originals (xx/<38 hex>)
 };
 
+struct ImportedTrack {
+    long long item_pid = 0;
+    std::string location;        // relative to iTunes_Control/Music, e.g. "F00/1A2B3C4D.mp3"
+};
+
 // Opens the SQLite file and inserts the tracks in one transaction. On failure the database is left unchanged and
 // `error` says what went wrong. Returns true on success. `artwork`, when given, receives the host artwork files the
 // caller must copy to the guest's Artwork/Originals folder (the rows in the database already point at them).
 bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error,
-                   std::vector<ArtworkCopy>* artwork = nullptr);
+                   std::vector<ArtworkCopy>* artwork = nullptr,
+                   std::vector<ImportedTrack>* imported = nullptr);
 
 }}  // namespace kern::musicdb

@@ -348,7 +348,7 @@ bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, 
 }  // namespace
 
 bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks, std::string& error,
-                   std::vector<ArtworkCopy>* artwork_out) {
+                   std::vector<ArtworkCopy>* artwork_out, std::vector<ImportedTrack>* imported) {
     sqlite3* db = nullptr;
     if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
         error = db ? sqlite3_errmsg(db) : "cannot open the music library";
@@ -563,6 +563,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
     };
 
     bool ok = true;
+    std::vector<ImportedTrack> imported_out;
 
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
         error = sqlite3_errmsg(db);
@@ -766,6 +767,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
             sv["search_album_artist"] = Value::integer(o_album_artist);
             if (!insert_row(db, "item_search", search_cols, sv, error)) { ok = false; break; }
         }
+        imported_out.push_back({ipid, t.location});
     }
 
     if (ok) {
@@ -777,6 +779,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
     } else {
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
     }
+    if (ok && imported) *imported = imported_out;
     return ok;
 }
 

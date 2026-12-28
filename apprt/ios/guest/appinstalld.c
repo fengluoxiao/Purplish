@@ -403,6 +403,19 @@ static int store_import_song(const char* name) {
     if (!g_song_queue) { put_music_status("failed", name, "no media download queue"); return 0; }
     void* dl = msg1(msg0(c_dl, "alloc"), "initWithDownloadMetadata:", md);
     if (!dl) { put_music_status("failed", name, "no SSDownload"); return 0; }
+    // Match libipodimport's server: let the queue finish the download itself and install a completion block. Without
+    // this the iOS 6 queue can retry the same song and import it twice.
+    int (*responds)(void*, void*, void*) = (int (*)(void*, void*, void*))objc_msgSend;
+    if (responds(g_song_queue, sel_registerName("respondsToSelector:"), sel_registerName("setShouldAutomaticallyFinishDownloads:")) & 0xff)
+        ((void (*)(void*, void*, int))objc_msgSend)(g_song_queue, sel_registerName("setShouldAutomaticallyFinishDownloads:"), 1);
+    if (responds(dl, sel_registerName("respondsToSelector:"), sel_registerName("setDownloadHandler:completionBlock:")) & 0xff) {
+#if defined(__clang__)
+        void (^cb)(void) = ^{};
+        ((void (*)(void*, void*, void*, void*))objc_msgSend)(dl, sel_registerName("setDownloadHandler:completionBlock:"), 0, (void*)cb);
+#else
+        ((void (*)(void*, void*, void*, void*))objc_msgSend)(dl, sel_registerName("setDownloadHandler:completionBlock:"), 0, 0);
+#endif
+    }
     // One call only: addDownload: can return NO after it has queued the download, and retrying enqueued the same
     // song twice. A real failure is reported; the user can import again.
     int ok = ((int (*)(void*, void*, void*))objc_msgSend)(g_song_queue, sel_registerName("addDownload:"), dl) & 0xff;

@@ -427,7 +427,8 @@ static int music_import_common(const char* root, const char* overlay, const char
 
     std::string error;
     std::vector<kern::musicdb::ArtworkCopy> artwork_copies;
-    if (!kern::musicdb::import_tracks(tmp_db.string(), metas, error, &artwork_copies)) {
+    std::vector<kern::musicdb::ImportedTrack> imported;
+    if (!kern::musicdb::import_tracks(tmp_db.string(), metas, error, &artwork_copies, &imported)) {
         rep.line("Could not update the music library: " + error);
         undo_files();
         return -EIO;
@@ -505,6 +506,18 @@ static int music_import_common(const char* root, const char* overlay, const char
             artwork_failed++;
             rep.line("Could not write the file move manifest: " + std::string(std::strerror(me)));
         }
+    }
+
+    // The helper calls ML3Track populateLocationPropertiesWithPath: for each new track before starting medialibraryd.
+    // That is the same asset-landing step the phone's iTunes sync uses; it fills the playback format/codec, integrity
+    // and location properties a direct database insert leaves incomplete.
+    if (hot && !imported.empty()) {
+        const std::string populate = purplish + "/music-populate";
+        std::string body;
+        for (const auto& it : imported)
+            body += std::to_string(it.item_pid) + "\t" + home + "/iTunes_Control/Music/" + it.location + "\n";
+        int pe = purplish_fs_write(root, overlay, populate.c_str(), body.data(), body.size());
+        if (pe != 0) rep.line("Could not write the track populate manifest: " + std::string(std::strerror(pe)));
     }
 
     rep.line("Added " + std::to_string(metas.size()) + (metas.size() == 1 ? " song." : " songs."));
@@ -606,7 +619,8 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     const std::string errorf = purplish + "/music-import-error";
     const std::string status = purplish + "/music-status";
     const std::string moves_file = purplish + "/music-moves";
-    for (const std::string& p : {request, ready, done, errorf, status, moves_file}) purplish_fs_remove(root, overlay, p.c_str());
+    const std::string populate_file = purplish + "/music-populate";
+    for (const std::string& p : {request, ready, done, errorf, status, moves_file, populate_file}) purplish_fs_remove(root, overlay, p.c_str());
 
     const std::string id = hex_name();
     if (!write_guest_atomic(root, overlay, request, id + "\n")) {
