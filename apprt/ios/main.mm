@@ -717,14 +717,10 @@ static void seed_fullscreen(const std::string& ov, bool on) {
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
-// Music import helper for iOS 7-10 32-bit guests: appinstalld runs in music-only mode (no IPA/MobileInstallation
-// path); the host's hot music import drops songs + metadata into Purplish/music-inbox. The helper is armv7; skip
-// 64-bit guests (iPhone 6s), where it cannot run.
+// Music import helper for iOS 7-10: appinstalld runs in music-only mode (no IPA/MobileInstallation path); the host's
+// hot music import drops songs + metadata into Purplish/music-inbox. The helper is armv7; 64-bit guests run it
+// through iOS's 32-bit compatibility (as 64-bit iOS can run 32-bit apps).
 static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
-    if (ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd")) {
-        LOG("music helper: 64-bit iOS guest; hot music import is off (armv7 helper)");
-        return false;
-    }
     std::string inst = guest_resource(@"appinstalld"), wrap = guest_resource(@"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no music import helper in this build"); return false; }
     std::string real = ov + "/usr/sbin/syslogd.real", rootsl = pkg + "/rootfs/usr/sbin/syslogd";
@@ -746,6 +742,21 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     unlink((m + "/appinstalld.pid").c_str());
     unlink((m + "/music-status").c_str());
     if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
+    // iOS 7+ launchd reads job plists from the overlay; this starts the helper directly even when the syslogd
+    // wrapper is not run on that version. appinstalld's pid file keeps the two starts from duplicating.
+    std::string ld = ov + "/System/Library/LaunchDaemons";
+    fs::create_directories(ld, ec);
+    static const char kPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "\t<key>Label</key>\n\t<string>com.purplish.music</string>\n"
+        "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/local/bin/appinstalld</string>\n\t</array>\n"
+        "\t<key>RunAtLoad</key>\n\t<true/>\n"
+        "\t<key>KeepAlive</key>\n\t<true/>\n"
+        "\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n"
+        "</dict>\n</plist>\n";
+    if (FILE* f = fopen((ld + "/com.purplish.music.plist").c_str(), "w")) { fwrite(kPlist, 1, sizeof kPlist - 1, f); fclose(f); }
     return true;
 }
 
