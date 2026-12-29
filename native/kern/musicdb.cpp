@@ -305,55 +305,25 @@ long long sort_order(SortMap& sm, const std::string& name, std::string& error) {
     return order;
 }
 
-// The base location id whose path is iTunes_Control/Music. Older libraries use 0; a newer one may number it
-// differently (iOS 16+ uses 3840), so look at the table instead of assuming.
-bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, std::string& error) {
+// The phone stores one base_location row per Music subfolder: (id, "iTunes_Control/Music/F00").
+// item_extra.location is the file name only. find_or_create_base_location mirrors that.
+bool find_or_create_base_location(sqlite3* db, std::vector<Column>& cols, const std::string& folder,
+                                  long long& out, std::string& error) {
     out = 0;
     if (!table_exists(db, "base_location")) return true;
-    cols = columns(db, "base_location");
+    if (cols.empty()) cols = columns(db, "base_location");
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT base_location_id, path FROM base_location ORDER BY base_location_id", -1, &st, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT base_location_id FROM base_location WHERE path=?", -1, &st, nullptr) != SQLITE_OK) {
         error = std::string("base_location: ") + sqlite3_errmsg(db);
         return false;
     }
-    const std::string needle = "iTunes_Control/Music";
-    bool found = false, have_empty = false;
-    long long empty_id = 0;
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        const long long id = sqlite3_column_int64(st, 0);
-        const unsigned char* p = sqlite3_column_text(st, 1);
-        std::string path = p ? (const char*)p : "";
-        while (!path.empty() && path.back() == '/') path.pop_back();
-        if (path.empty()) {
-            if (!have_empty) { have_empty = true; empty_id = id; }
-            continue;
-        }
-        if (path == needle || (path.size() > needle.size() && path.compare(path.size() - needle.size(), needle.size(), needle) == 0 &&
-                               path[path.size() - needle.size() - 1] == '/')) {
-            out = id;
-            found = true;
-            break;
-        }
+    sqlite3_bind_text(st, 1, folder.c_str(), -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+        return true;
     }
     sqlite3_finalize(st);
-    if (found) {
-        // Old tracks may still point at an empty base_location row; repair those too.
-        sqlite3_exec(db, "UPDATE base_location SET path='iTunes_Control/Music' WHERE path IS NULL OR path=''", nullptr, nullptr, nullptr);
-        return true;
-    }
-    // ML3Track absoluteFilePath builds /var/mobile/Media + base_location.path + '/' + item_extra.location.
-    // A base_location row with an empty path (our earlier direct inserts created (0, '')) makes the file path
-    // /var/mobile/Media//F00/name, so medialibraryd's integrity check cannot find the file and clears the location.
-    // Repair that row instead of leaving it empty; older tracks that point at it start working too.
-    if (have_empty) {
-        const std::string sql = "UPDATE base_location SET path='iTunes_Control/Music' WHERE path IS NULL OR path=''";
-        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
-            error = std::string("base_location: ") + sqlite3_errmsg(db);
-            return false;
-        }
-        out = empty_id;
-        return true;
-    }
     long long next = 0;
     if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(base_location_id), -1) + 1 FROM base_location", -1, &st, nullptr) == SQLITE_OK) {
         if (sqlite3_step(st) == SQLITE_ROW) next = sqlite3_column_int64(st, 0);
@@ -361,9 +331,72 @@ bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, 
     }
     std::map<std::string, Value> v;
     v["base_location_id"] = Value::integer(next);
-    v["path"] = Value::text("iTunes_Control/Music");
+    v["path"] = Value::text(folder);
     if (!insert_row(db, "base_location", cols, v, error)) return false;
     out = next;
+    return true;
+}
+
+// Older Purplish builds stored item_extra.location as "F00/name" and pointed base_location at the parent (or an
+// empty row). Canonicalize those rows to base_location "iTunes_Control/Music/F00" + location "name".
+bool repair_legacy_locations(sqlite3* db, std::vector<Column>& base_cols, std::string& error) {
+    if (!table_exists(db, "base_location")) return true;
+    base_cols = columns(db, "base_location");
+    sqlite3_stmt* st = nullptr;
+    const char* q = "SELECT i.item_pid, e.location FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
+                    "WHERE e.location LIKE '%/%'";
+    if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) != SQLITE_OK) {
+        error = std::string("item_extra: ") + sqlite3_errmsg(db);
+        return false;
+    }
+    std::vector<std::pair<long long, std::string>> rows;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char* loc = sqlite3_column_text(st, 1);
+        if (loc && *loc) rows.push_back({sqlite3_column_int64(st, 0), (const char*)loc});
+    }
+    sqlite3_finalize(st);
+    for (const auto& r : rows) {
+        const std::string& loc = r.second;
+        const size_t slash = loc.rfind('/');
+        if (slash == std::string::npos || slash + 1 >= loc.size()) continue;
+        std::string dir = loc.substr(0, slash);
+        std::string file = loc.substr(slash + 1);
+        std::string folder = dir;
+        if (folder.rfind("iTunes_Control/Music/", 0) != 0) folder = "iTunes_Control/Music/" + folder;
+        long long id = 0;
+        if (!find_or_create_base_location(db, base_cols, folder, id, error)) return false;
+        std::string usql = "UPDATE item_extra SET location=" + quote(file) + " WHERE item_pid=" + std::to_string(r.first);
+        if (sqlite3_exec(db, usql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+            error = std::string("item_extra: ") + sqlite3_errmsg(db);
+            return false;
+        }
+        std::string isql = "UPDATE item SET base_location_id=" + std::to_string(id) + " WHERE item_pid=" + std::to_string(r.first);
+        if (sqlite3_exec(db, isql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+            error = std::string("item: ") + sqlite3_errmsg(db);
+            return false;
+        }
+    }
+    // Tracks with a bare filename but no folder (a partially completed import) go into F00, the only folder this
+    // importer creates.
+    const char* q2 = "SELECT i.item_pid, e.location FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
+                     "WHERE i.base_location_id=0 AND e.location<>'' AND e.location NOT LIKE '%/%'";
+    if (sqlite3_prepare_v2(db, q2, -1, &st, nullptr) == SQLITE_OK) {
+        rows.clear();
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* loc = sqlite3_column_text(st, 1);
+            if (loc && *loc) rows.push_back({sqlite3_column_int64(st, 0), (const char*)loc});
+        }
+        sqlite3_finalize(st);
+        long long id = 0;
+        if (!rows.empty() && !find_or_create_base_location(db, base_cols, "iTunes_Control/Music/F00", id, error)) return false;
+        for (const auto& r : rows) {
+            std::string isql = "UPDATE item SET base_location_id=" + std::to_string(id) + " WHERE item_pid=" + std::to_string(r.first);
+            if (sqlite3_exec(db, isql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+                error = std::string("item: ") + sqlite3_errmsg(db);
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -431,8 +464,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
     if (!load_sort_map(db, sort_map, error)) return false;
 
     std::vector<Column> base_cols;
-    long long base_id = 0;
-    if (!find_base_location(db, base_cols, base_id, error)) return false;
+    if (!repair_legacy_locations(db, base_cols, error)) return false;
 
     std::set<long long> item_pids = load_ids(db, "item", "item_pid");
     const long long now = (long long)std::time(nullptr) - 978307200;
@@ -660,6 +692,18 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         const std::string genre = t.genre.empty() ? "Unknown Genre" : t.genre;
         const long long ipid = next_id(item_pids);
 
+        long long base_id = 0;
+        std::string db_location = t.location;
+        if (!base_cols.empty()) {
+            const size_t slash = t.location.rfind('/');
+            const std::string dir = slash == std::string::npos ? "" : t.location.substr(0, slash);
+            const std::string file = slash == std::string::npos ? t.location : t.location.substr(slash + 1);
+            std::string folder = "iTunes_Control/Music";
+            if (!dir.empty()) folder += "/" + dir;
+            if (!find_or_create_base_location(db, base_cols, folder, base_id, error)) { ok = false; break; }
+            db_location = file;
+        }
+
         long long artist_pid = 0, album_artist_pid = 0, album_pid = 0, genre_id = 0;
         if (!ensure_named(artists, artist, artist_pid, [&](std::map<std::string, Value>& v) {
                 v["sort_item_artist"] = Value::text(artist);
@@ -744,7 +788,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         ev["track_count"] = Value::integer(t.track_count > 0 ? t.track_count : 1);
         ev["artwork_cache_id"] = Value::integer(0);
         ev["location_type"] = Value::integer(0);
-        ev["location"] = Value::text(t.location);
+        ev["location"] = Value::text(db_location);
         ev["location_kind_id"] = Value::integer(location_kind_for_audio(t.audio_format, t.extension));
         ev["extension"] = Value::integer(ext);
         ev["date_created"] = Value::integer(now);
