@@ -326,8 +326,8 @@ private enum NativeMusicImport {
         if n < 0 { return Result(fatal: text.isEmpty ? "Could not import music." : text) }
         if hot {
             var statusText = ""
-            // StoreServices queues the songs and the system imports them asynchronously; give the helper a moment to
-            // pick them up, then show its status and the library summary.
+            // The guest helper imports asynchronously (StoreServices on iOS 5/6, AirTraffic/ATC on iOS 9 arm64); give it
+            // a moment to pick the songs up, then show its status and the library summary.
             Thread.sleep(forTimeInterval: 1.0)
             var status = [CChar](repeating: 0, count: 512)
             if purplish_music_status(root, overlay, &status, status.count) == 0 {
@@ -335,6 +335,9 @@ private enum NativeMusicImport {
                     .replacingOccurrences(of: "\t", with: " ")
             }
             if !statusText.isEmpty { text += "\nMusic helper: " + statusText }
+            if statusText.lowercased().hasPrefix("pairing") {
+                text += "\nTap Trust on this iPhone to allow the import. The songs will be added automatically."
+            }
             var summary = [CChar](repeating: 0, count: 4096)
             if purplish_music_summary(root, overlay, &summary, summary.count) == 0 {
                 let s = String(cString: summary).trimmingCharacters(in: .whitespacesAndNewlines)

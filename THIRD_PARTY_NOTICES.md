@@ -147,6 +147,50 @@ line:
 - Licence: zlib
 - Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
 
+## OpenPod (AirTraffic/ATC sync protocol)
+
+- Source: https://github.com/Jdquimbiulco/OpenPod
+- Licence: GPL-3.0-or-later
+- Copyright: Jdquimbiulco and OpenPod contributors
+- The Rust iOS 9 music helper in `apprt/ios/guest/openpod-musicd/` adapts
+  OpenPod's `src/sync/atc.rs` (Grappa signing, ATC handshake, AFC upload and
+  the AirTraffic sync sequence). The adapted source is distributed here under
+  the same GPL-3.0-or-later licence as Purplish.
+
+## idevice (Rust crate, linked into the iOS 9 music helper)
+
+- Source: https://github.com/jkcoxson/idevice
+- Licence: MIT
+- Copyright (c) Jackson Coxson
+- Used for lockdown pairing, TCP connections, AFC and rustls/ring TLS.
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
+## Rust crates in the iOS 9 music helper
+
+The helper's dependencies are pinned in `apprt/ios/guest/openpod-musicd/Cargo.lock`.
+They are all licence-compatible with GPL-3.0-or-later: plist (MIT), lofty (MIT),
+tokio (MIT), rustls (Apache-2.0/MIT/ISC), ring (ISC-style), aes/cbc/hmac/sha1/sha2
+(MIT/Apache-2.0), rsa/x509-cert (MIT/Apache-2.0), and the remaining transitive crates
+listed there. Their copyright notices and licence texts are in the crates' sources
+in the Rust registry at build time.
+
 ## Not included: Apple software
 
 Purplish contains no Apple code. It runs iOS system software (dyld, the dyld

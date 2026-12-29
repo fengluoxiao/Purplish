@@ -3,7 +3,7 @@
 # into <out>: appinstalld (signed with installd's allowedSPI entitlement, needs ldid), syslogd-wrap and appcompat.dylib.
 set -e
 # Xcode script phases do not inherit the workflow's GITHUB_PATH; find ldid in the system/Homebrew prefixes.
-PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 export PATH
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh <out dir>}
@@ -51,6 +51,20 @@ xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdl
 rm -rf "$o64"
 ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-arm64"
 ldid -S "$out/syslogd-wrap-arm64"
+# iOS 9 arm64: the official AirTraffic/ATC helper (Rust, uses idevice + the OpenPod ATC protocol). The
+# C helper above remains for iOS 7/8/10; the host seeds this binary only for iOS 9. Build it here so the
+# Xcode script phase and the CI guest check both produce it. Missing cargo is a warning, not a build error.
+if command -v cargo >/dev/null 2>&1; then
+  rust_root=$(cd "$here/../../.." && pwd)
+  export CARGO_TARGET_DIR="$rust_root/.build-rust-target"
+  export IPHONEOS_DEPLOYMENT_TARGET=9.0
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-miphoneos-version-min=9.0"
+  ( cd "$here/openpod-musicd" && cargo build --release --target aarch64-apple-ios )
+  cp "$CARGO_TARGET_DIR/aarch64-apple-ios/release/purplish-musicd" "$out/musicimportd-atc-arm64"
+  ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-atc-arm64"
+else
+  echo "warning: cargo not found; the iOS 9 AirTraffic music helper is not built" >&2
+fi
 
 
 # jbme.armv6.dylib: JailbreakMe 2.0 on iOS 3.1.x (armv6 boards too; see jbme.c), linked the same way.

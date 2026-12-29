@@ -1,0 +1,28 @@
+[package]
+name = "purplish-musicd"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "purplish-musicd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+plist = "1.8"
+lofty = "0.22"
+libc = "0.2"
+idevice = { version = "=0.1.68", default-features = false, features = ["tcp", "pair", "afc", "ring"] }
+tokio = { version = "1", features = ["rt", "io-util", "time", "net", "sync"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

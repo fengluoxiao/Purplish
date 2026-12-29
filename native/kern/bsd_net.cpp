@@ -7,6 +7,7 @@
 // and errno); the guest's own address (en0, net/) is mapped to the host's on bind/connect and back
 // on getsockname. PF_ROUTE and PF_SYSTEM are emulated in net/.
 #include <poll.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -85,6 +86,44 @@ std::mutex g_nsp_mu;
 std::unordered_set<int> g_nsp;
 bool nosigpipe_get(int hfd) { std::lock_guard<std::mutex> g(g_nsp_mu); return g_nsp.count(hfd) != 0; }
 void nosigpipe_set(int hfd, bool on) { std::lock_guard<std::mutex> g(g_nsp_mu); if (on) g_nsp.insert(hfd); else g_nsp.erase(hfd); }
+// A guest TCP listener usually shares the host port, but lockdownd's 62078 is held by the iPhone's own
+// lockdownd and other fixed guest ports may be taken too. The emulator binds those to a free host port;
+// remember the mapping so a guest connect to the port it knows (127.0.0.1:62078, a lockdownd service
+// port, ...) reaches the guest's own listener instead of the host's service or nothing.
+std::mutex g_listen_mu;
+std::unordered_map<uint16_t, uint16_t> g_listen4, g_listen6;
+uint16_t guest_port_of(const sockaddr_storage& sa) {
+    if (sa.ss_family == AF_INET) return ntohs(((const sockaddr_in*)&sa)->sin_port);
+    if (sa.ss_family == AF_INET6) return ntohs(((const sockaddr_in6*)&sa)->sin6_port);
+    return 0;
+}
+void set_guest_port(sockaddr_storage& sa, uint16_t p) {
+    if (sa.ss_family == AF_INET) ((sockaddr_in*)&sa)->sin_port = htons(p);
+    else if (sa.ss_family == AF_INET6) ((sockaddr_in6*)&sa)->sin6_port = htons(p);
+}
+void remember_guest_listen(uint16_t guest_port, int hfd) {
+    if (!guest_port) return;
+    int type = 0; socklen_t tl = sizeof type;
+    if (hostio::getsockopt(hfd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return;
+    sockaddr_storage a{}; socklen_t al = sizeof a;
+    if (hostio::getsockname(hfd, (sockaddr*)&a, &al) != 0) return;
+    uint16_t host_port = guest_port_of(a);
+    if (!host_port) return;
+    std::lock_guard<std::mutex> g(g_listen_mu);
+    if (a.ss_family == AF_INET6) g_listen6[guest_port] = host_port;
+    else g_listen4[guest_port] = host_port;
+}
+bool mapped_guest_listen(sockaddr_storage& sa) {
+    uint16_t p = guest_port_of(sa);
+    if (!p) return false;
+    uint16_t mapped = 0;
+    { std::lock_guard<std::mutex> g(g_listen_mu);
+      auto& m = sa.ss_family == AF_INET6 ? g_listen6 : g_listen4;
+      auto it = m.find(p); if (it != m.end()) mapped = it->second; }
+    if (!mapped) return false;
+    set_guest_port(sa, mapped);
+    return true;
+}
 // AF_UNIX peer credentials. Every guest task lives in this one host process, so the host's
 // LOCAL_PEERCRED / LOCAL_PEERPID name the emulator (host uid), not the guest peer. launchd (iOS 7)
 // closes /var/tmp/launchd/sock clients whose cr_uid != its euid. Each end gets the guest creds of
@@ -156,6 +195,7 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
     sockaddr_storage sa;
     socklen_t l;
     if (!sa_in(k, a[1], a[2], sa, l, true)) return Ret::fail(EINVAL);
+    const uint16_t want_port = guest_port_of(sa);
     net::rewrite_bind(&sa, l);
     // A guest sshd's port 22 is a privileged port on the host (an iPhone app may not bind it) and is
     // Remote Login's on a Mac, so it listens on host port 2222 (PURPLISH_SSH_PORT, the device's Settings page):
@@ -180,7 +220,7 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
     int r = hostio::bind(s, (sockaddr*)&sa, l);
     // The guest's fixed ports share the host's port space: on an iPhone host, its own lockdownd holds
     // 62078 (iPhone OS 1.x lockdownd exits when its bind fails), and on a Mac another emulator may. The
-    // guest owns its whole port space, so take any free port instead; nothing in the guest dials these.
+    // guest owns its whole port space, so take any free port instead and remember it for guest connects.
     if (r < 0 && errno == EADDRINUSE && (sa.ss_family == AF_INET || sa.ss_family == AF_INET6)) {
         uint16_t* port = sa.ss_family == AF_INET ? &((sockaddr_in*)&sa)->sin_port : &((sockaddr_in6*)&sa)->sin6_port;
         if (*port) {
@@ -190,6 +230,7 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
             fprintf(stderr, "[net] %d bind: port %u in use on the host; %s\n", k.task().pid, want, r == 0 ? "bound to a free port" : strerror(errno));
         }
     }
+    if (r == 0) remember_guest_listen(want_port, s);
     if (k.trace || r < 0) fprintf(stderr, "[net] %d bind -> %d %s\n", k.task().pid, r, r < 0 ? strerror(errno) : "");
     return r < 0 ? Ret::fail(errno) : Ret::ok(0);
 }
@@ -202,6 +243,10 @@ Ret sys_connect(Kernel& k, const uint32_t* a) {
     if (int e; !sa_in(k, a[1], a[2], sa, l, false, &e)) return Ret::fail(e);
     if (Ret rr; net::connect_hook(k, a[0], &sa, l, rr)) return rr;   // PF_SYSTEM kernel controls (net/)
     net::rewrite_connect(&sa, l);
+    // The guest may dial a port its own lockdownd or service listens on (62078, or a StartService port).
+    // The listener may have been moved to a free host port because the host already held the port.
+    if (sa.ss_family == AF_INET && (ntohl(((sockaddr_in*)&sa)->sin_addr.s_addr) >> 24) == 127) mapped_guest_listen(sa);
+    else if (sa.ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((sockaddr_in6*)&sa)->sin6_addr)) mapped_guest_listen(sa);
     int r = hostio::connect(s, (sockaddr*)&sa, l);
     const int err = r < 0 ? errno : 0;
     net::log_connect(k.task().pid, &sa, l, r, err);

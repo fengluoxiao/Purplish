@@ -8,6 +8,8 @@ build-*/
 __pycache__/
 .DS_Store
 *.log
+/.build-rust-target/
+**/target/
 
 # iOS 6.1 SDK + app build output (not in git)
 /sdk/

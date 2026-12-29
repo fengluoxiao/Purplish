@@ -114,6 +114,9 @@ list. Some are early bring-up.
   itself (no shutdown). The helper is armv7 on 32-bit iOS 7-10 and native arm64
   on 64-bit iOS 7-10; iOS 5/6 use appinstalld. iOS 1-4's iPod app keeps its
   library in iTunesDB, which this importer does not write yet.
+  On iOS 9 arm64 the helper imports through Apple's AirTraffic/ATC and AFC
+  services (the same protocol as OpenPod); the first import asks you to tap
+  **Trust** on the guest.
 - **Secure websites** work on old Safari: Purplish brings an up-to-date list of
   trusted certificates.
 - **Jailbreak tools**: file owners and permissions, `setuid` programs and `#!`

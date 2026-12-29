@@ -56,6 +56,13 @@ jobs:
         id: version
         run: echo "value=$(plutil -extract CFBundleShortVersionString raw apprt/ios/Info.plist)" >> "$GITHUB_OUTPUT"
 
+      - name: Install Rust for the iOS 9 AirTraffic helper
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-apple-ios
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Check guest helpers
         run: |
           echo "ldid: $(command -v ldid)"
@@ -66,6 +73,15 @@ jobs:
             exit 1
           }
           echo "guest helpers built"
+          # iOS 9 has no clock_gettime/getentropy. The Rust helper must not import them (it supplies its own
+          # clock_gettime); otherwise dyld rejects the binary before main().
+          if [ -f "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" ]; then
+            if xcrun nm -u "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -Eq '_(clock_gettime|getentropy)$'; then
+              echo "ATC helper still imports a symbol iOS 9 does not have:"
+              xcrun nm -u "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -E '_(clock_gettime|getentropy)$'
+              exit 1
+            fi
+          fi
 
       - name: Build packages
         env:
