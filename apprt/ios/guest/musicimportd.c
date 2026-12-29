@@ -282,6 +282,8 @@ int main(void) {
     mkdir(DIRP, 0755); mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
     // One helper per boot (the syslogd wrapper starts it).
     if (!claim_pid(DIRP "/musicimportd.pid")) return 0;
+    void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
+    mkstr = cf ? dlsym(cf, "CFStringCreateWithCString") : 0;
     music_coord_init();
     for (;;) { music_poll(); usleep(250000); }
 }
