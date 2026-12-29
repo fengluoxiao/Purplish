@@ -224,6 +224,15 @@ pub extern "C" fn clock_gettime(clk_id: libc::clockid_t, tp: *mut libc::timespec
     -1
 }
 
+// APFS cloning (fclonefileat) is iOS 10+. Rust std's fs::copy tries it first and falls back to fcopyfile
+// when it fails with ENOTSUP. Report that, so file copies work on iOS 9's HFS+.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn fclonefileat(_srcfd: libc::c_int, _dst_dirfd: libc::c_int, _dst: *const libc::c_char, _flags: u32) -> libc::c_int {
+    unsafe { *libc::__error() = libc::ENOTSUP; }
+    -1
+}
+
 fn main() {
     let _ = fs::create_dir_all(INBOX);
     let _ = fs::create_dir_all(WORK);

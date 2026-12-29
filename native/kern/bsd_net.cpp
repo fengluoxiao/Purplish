@@ -230,7 +230,7 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
             fprintf(stderr, "[net] %d bind: port %u in use on the host; %s\n", k.task().pid, want, r == 0 ? "bound to a free port" : strerror(errno));
         }
     }
-    if (r == 0) remember_guest_listen(want_port, s);
+    if (r == 0 && k.task().euid == 0) remember_guest_listen(want_port, s);
     if (k.trace || r < 0) fprintf(stderr, "[net] %d bind -> %d %s\n", k.task().pid, r, r < 0 ? strerror(errno) : "");
     return r < 0 ? Ret::fail(errno) : Ret::ok(0);
 }

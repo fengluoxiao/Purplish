@@ -76,9 +76,15 @@ jobs:
           # iOS 9 has no clock_gettime/getentropy. The Rust helper must not import them (it supplies its own
           # clock_gettime); otherwise dyld rejects the binary before main().
           if [ -f "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" ]; then
-            if xcrun nm -u "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -Eq '_(clock_gettime|getentropy)$'; then
+            # The binary is stripped; read the Mach-O bind tables (nm -u would show nothing).
+            if xcrun llvm-objdump --macho --bind --lazy-bind --weak-bind "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -Eq '_(clock_gettime|fclonefileat|getentropy)$'; then
               echo "ATC helper still imports a symbol iOS 9 does not have:"
-              xcrun nm -u "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -E '_(clock_gettime|getentropy)$'
+              xcrun llvm-objdump --macho --bind --lazy-bind --weak-bind "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -E '_(clock_gettime|fclonefileat|getentropy)$'
+              exit 1
+            fi
+            xcrun vtool -show-build "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" || true
+            if ! xcrun vtool -show-build "$RUNNER_TEMP/guest-check/musicimportd-atc-arm64" | grep -Eq '(minos|version) 9\.0'; then
+              echo "ATC helper minimum OS was not lowered to 9.0"
               exit 1
             fi
           fi

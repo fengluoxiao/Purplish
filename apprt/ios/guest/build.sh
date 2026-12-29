@@ -60,7 +60,10 @@ if command -v cargo >/dev/null 2>&1; then
   export IPHONEOS_DEPLOYMENT_TARGET=9.0
   export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-miphoneos-version-min=9.0"
   ( cd "$here/openpod-musicd" && cargo build --release --target aarch64-apple-ios )
-  cp "$CARGO_TARGET_DIR/aarch64-apple-ios/release/purplish-musicd" "$out/musicimportd-atc-arm64"
+  # Rust's prebuilt iOS std objects carry a 10.0 minimum version, so the link takes 10.0 even with
+  # -miphoneos-version-min=9.0. The helper only imports iOS 9 symbols (checked by the CI bind-table
+  # test), so lower the load command to 9.0 before signing.
+  xcrun vtool -set-build-version ios 9.0 9.3.5 -replace -output "$out/musicimportd-atc-arm64" "$CARGO_TARGET_DIR/aarch64-apple-ios/release/purplish-musicd"
   ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-atc-arm64"
 else
   echo "warning: cargo not found; the iOS 9 AirTraffic music helper is not built" >&2
