@@ -6,14 +6,17 @@ mod atc;
 
 use anyhow::{anyhow, Context, Result};
 use idevice::pairing_file::PairingFile;
-use idevice::provider::TcpProvider;
+use idevice::provider::IdeviceProvider;
 use idevice::services::lockdown::LockdownClient;
-use idevice::Idevice;
+use idevice::{Idevice, IdeviceError};
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::net::TcpStream;
 
 const INBOX: &str = "/private/var/mobile/Media/Purplish/music-inbox";
@@ -21,6 +24,38 @@ const WORK: &str = "/private/var/mobile/Media/Purplish/music-work";
 const STATUS: &str = "/private/var/mobile/Media/Purplish/music-status";
 const PIDFILE: &str = "/private/var/mobile/Media/Purplish/musicimportd.pid";
 const PAIRING: &str = "/private/var/mobile/Media/Purplish/pairing.plist";
+
+// lockdownd's USB endpoint is its AF_UNIX listener; the emulator presents this helper to that socket as the
+// kernel USB mux, so the official Pair/StartSession path works. Service ports (AFC/ATC) are still TCP.
+#[derive(Clone, Debug)]
+struct PurplishProvider { pairing_file: PairingFile, label: String }
+impl IdeviceProvider for PurplishProvider {
+    fn connect(&self, port: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        let label = self.label.clone();
+        Box::pin(async move {
+            if port == 62078 {
+                #[cfg(unix)]
+                {
+                    let stream: Box<dyn idevice::ReadWrite> = Box::new(UnixStream::connect("/var/run/lockdown.sock").await?);
+                    Ok(Idevice::new(stream, label))
+                }
+                #[cfg(not(unix))]
+                {
+                    let stream: Box<dyn idevice::ReadWrite> = Box::new(TcpStream::connect(("127.0.0.1", 62078)).await?);
+                    Ok(Idevice::new(stream, label))
+                }
+            } else {
+                let stream: Box<dyn idevice::ReadWrite> = Box::new(TcpStream::connect(("127.0.0.1", port)).await?);
+                Ok(Idevice::new(stream, label))
+            }
+        })
+    }
+    fn label(&self) -> &str { &self.label }
+    fn get_pairing_file(&self) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        let pairing_file = self.pairing_file.clone();
+        Box::pin(async move { Ok(pairing_file) })
+    }
+}
 
 fn write_status(state: &str, name: &str, detail: &str) {
     let text = format!("{}\t{}\t{}\n", state, name, detail.replace('\n', " "));
@@ -160,10 +195,15 @@ async fn ensure_pairing() -> Result<PairingFile> {
     if Path::new(PAIRING).exists() {
         return PairingFile::read_from_file(PAIRING).map_err(|e| anyhow!("pairing file: {e}"));
     }
-    // Pair with the guest's own lockdownd over its TCP listener. This is the normal host Pair flow: iOS shows
-    // a Trust dialog; after the user accepts, lockdownd stores the pair record and we keep it in the overlay.
-    let stream = TcpStream::connect(("127.0.0.1", 62078)).await.context("lockdownd is not listening on 62078")?;
-    let idevice = Idevice::new(Box::new(stream), "Purplish");
+    // Pair with the guest's own lockdownd over its USB (AF_UNIX) endpoint. This is the normal host Pair flow:
+    // iOS shows a Trust dialog; after the user accepts, lockdownd stores the pair record and we keep it in the overlay.
+    let stream: Box<dyn idevice::ReadWrite> = {
+        #[cfg(unix)]
+        { Box::new(UnixStream::connect("/var/run/lockdown.sock").await.context("lockdownd USB socket is not available")?) }
+        #[cfg(not(unix))]
+        { Box::new(TcpStream::connect(("127.0.0.1", 62078)).await.context("lockdownd is not listening on 62078")?) }
+    };
+    let idevice = Idevice::new(stream, "Purplish");
     let mut lockdown = LockdownClient::new(idevice);
     write_status("pairing", "", "tap Trust on this iPhone to allow Purplish to import music");
     let host_id = uuid_like();
@@ -265,12 +305,7 @@ fn main() {
                 continue;
             }
         };
-        let provider = TcpProvider {
-            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            scope_id: None,
-            pairing_file: pairing,
-            label: "Purplish".to_string(),
-        };
+        let provider = PurplishProvider { pairing_file: pairing, label: "Purplish".to_string() };
         match rt.block_on(atc::sync_tracks(&provider, &tracks)) {
             Ok((ok, failed)) => {
                 for (i, audio) in audio_paths.iter().enumerate() {

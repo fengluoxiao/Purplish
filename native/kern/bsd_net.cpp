@@ -139,11 +139,24 @@ void note_peer(Kernel& k, int hfd) {
     g_peer[so] = {k.task().pid, k.task().euid, k.task().egid};
 }
 // LOCAL_PEERCRED (1) / LOCAL_PEERPID (2) at SOL_LOCAL (0). False: not ours, use the host answer.
+// lockdownd's USB endpoint is its own AF_UNIX listener (/var/run/lockdown.sock), and it treats a peer with
+// PID 0 as the kernel USB mux (only that connection type may Pair). The guest's helper is a normal
+// user-space process, so a connection to this one socket is presented as the kernel peer; its services
+// then use the normal TCP ports. This is the minimal virtual USB/usbmux bridge for Pair/StartSession.
+bool lockdownd_unix(int hfd) {
+    sockaddr_un u{}; socklen_t l = sizeof u;
+    if (hostio::getsockname(hfd, (sockaddr*)&u, &l) != 0 || u.sun_family != AF_UNIX) return false;
+    std::string p(u.sun_path);
+    const char k[] = "lockdown.sock";
+    return p.size() >= sizeof k - 1 && p.compare(p.size() - (sizeof k - 1), sizeof k - 1, k) == 0;
+}
 bool peer_opt(Kernel& k, int hfd, uint32_t opt, uint32_t optval, uint32_t optlen_p) {
     uint64_t conn = 0;
     if (!host_sockinfo(hfd, nullptr, &conn) || !conn) return false;
     PeerCred pc;
-    {
+    if (lockdownd_unix(hfd) && k.task().exe.find("lockdownd") != std::string::npos) {
+        pc = {0, 0, 0};
+    } else {
         std::lock_guard<std::mutex> g(g_peer_mu);
         auto it = g_peer.find(conn);
         if (it == g_peer.end()) return false;
