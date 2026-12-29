@@ -513,6 +513,15 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         pv["sample_rate"] = Value::real(t.sample_rate > 0 ? (double)t.sample_rate : 44100.0);
         pv["duration"] = Value::integer(t.duration_frames);
         pv["data_kind"] = Value::integer(0);
+        pv["codec_subtype"] = Value::integer(0);
+        pv["has_video"] = Value::integer(0);
+        if (t.extension == "mp3") {
+            pv["format"] = Value::text("MP3");
+            pv["codec_type"] = Value::integer(0x2e6d7033LL);
+        } else if (t.extension == "m4a" || t.extension == "m4b") {
+            pv["format"] = Value::text("m4a");
+            pv["codec_type"] = Value::integer(0x6d703461LL);
+        }
         pv["gapless_heuristic_info"] = Value::integer(t.gapless_heuristic);
         pv["gapless_encoding_delay"] = Value::integer(t.gapless_delay);
         pv["gapless_encoding_drain"] = Value::integer(t.gapless_drain);

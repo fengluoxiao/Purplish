@@ -751,7 +751,8 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     const std::string errorf = purplish + "/music-import-error";
     const std::string status = purplish + "/music-status";
     const std::string moves_file = purplish + "/music-moves";
-    for (const std::string& p : {request, ready, done, errorf, status, moves_file}) purplish_fs_remove(root, overlay, p.c_str());
+    const std::string sync_status_file = purplish + "/music-sync-status";
+    for (const std::string& p : {request, ready, done, errorf, status, moves_file, sync_status_file}) purplish_fs_remove(root, overlay, p.c_str());
 
     const std::string id = hex_name();
     if (!write_guest_atomic(root, overlay, request, id + "\n")) {
@@ -784,7 +785,7 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     bool helper_done = false;
     const std::string done_prefix = "done\t" + id + "\t";
     const std::string fail_prefix = "failed\t" + id + "\t";
-    for (int attempt = 0; attempt < 600; ++attempt) {   // integrity and artwork generation may take a few extra seconds
+    for (int attempt = 0; attempt < 200; ++attempt) {   // artwork generation plus a short system-import head start
         std::string s;
         int e = 0;
         if (read_guest(root, overlay, status, s, e) &&
@@ -796,6 +797,24 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     }
 
     for (const std::string& p : {request, ready, done, errorf}) purplish_fs_remove(root, overlay, p.c_str());
+    if (helper_done) {
+        std::string ss;
+        int se = 0;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (read_guest(root, overlay, sync_status_file, ss, se)) {
+                std::string t = trim_ws(ss);
+                if (!t.empty() && t.rfind("started", 0) != 0) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (read_guest(root, overlay, sync_status_file, ss, se)) {
+            std::string t = trim_ws(ss);
+            if (!t.empty()) {
+                for (char& c : t) if (c == '\t') c = ' ';
+                rep.line("System import: " + t);
+            }
+        }
+    }
     if (added > 0) rep.line("Reopen Music to see the songs.");
     if (!helper_done) rep.line("The music helper did not report completion; reopen Music to check.");
     return added;

@@ -311,6 +311,11 @@ static void mc_populate_tracks(void) {
 
 static volatile int g_sync_done;
 static volatile int g_sync_ok;
+static volatile long long g_sync_error_code;
+static char g_sync_error[200];
+static void* g_sync_svc;
+static void* g_sync_imp;
+static int g_sync_svc_owned;
 #if defined(__clang__)
 typedef void (^McSyncCompletion)(void*, void*);
 #else
@@ -321,13 +326,20 @@ static void mc_set_bool(void* obj, const char* sel, int value) {
     if (mc_responds(obj, sel)) ((void (*)(void*, void*, int))objc_msgSend)(obj, sel_registerName(sel), value);
 }
 
+static void mc_sync_status(const char* state, int ok, int attempts) {
+    char b[400];
+    snprintf(b, sizeof b, "%s\t%d\t%d\t%lld\t%s\n", state, ok, attempts, g_sync_error_code, g_sync_error);
+    mc_write_atomic(DIRP "/music-sync-status", b);
+    mc_log(b);
+}
+
 // Ask the running medialibraryd to run its own iTunes-sync import session for the staged Sync_*.plist. The host has
 // already written the direct database rows and the audio files. Each insert_track carries our item_pid as pid and
-// item_store.sync_id matches it, so ML3ImportSession updates the existing row; after the commit the daemon's
-// _recoverExistingAsset:forTrackId: checks /var/mobile/Media/<location> and calls populateLocationPropertiesWithPath:.
-static void mc_sync_import(void) {
+static int mc_sync_import(void) {
     const char* plist = "/private/var/mobile/Media/iTunes_Control/Sync/Media/Sync_00000000.plist";
-    if (!mc_exists(plist)) return;
+    g_sync_error_code = 0;
+    g_sync_error[0] = 0;
+    if (!mc_exists(plist)) { mc_sync_status("skipped", 0, 0); return 0; }
     dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
     void* ml = dlopen("/System/Library/PrivateFrameworks/MusicLibrary.framework/MusicLibrary", 1);
     void* c_service = objc_getClass("MLMediaLibraryService");
@@ -335,9 +347,9 @@ static void mc_sync_import(void) {
     void* c_nsstr = objc_getClass("NSString");
     void* c_pool = objc_getClass("NSAutoreleasePool");
     if (!ml || !c_service || !c_import || !c_nsstr) {
-        mc_log("sync: MusicLibrary classes unavailable");
-        unlink(plist);
-        return;
+        snprintf(g_sync_error, sizeof g_sync_error, "%s", "MusicLibrary classes unavailable");
+        mc_sync_status("failed", 0, 0);
+        return 0;
     }
     void* pool = c_pool ? mc_msg0(mc_msg0(c_pool, "alloc"), "init") : 0;
     void* dbpath = mc_msg1(c_nsstr, "stringWithUTF8String:", "/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
@@ -345,10 +357,10 @@ static void mc_sync_import(void) {
     void* imp = alloc ? ((void* (*)(void*, void*, void*, void*, void*))objc_msgSend)(
         alloc, sel_registerName("initWithLibraryPath:trackData:playlistData:"), dbpath, 0, 0) : 0;
     if (!imp) {
-        mc_log("sync: cannot create database import");
+        snprintf(g_sync_error, sizeof g_sync_error, "%s", "cannot create ML3MutableDatabaseImport");
+        mc_sync_status("failed", 0, 0);
         if (pool) mc_msg0(pool, "drain");
-        unlink(plist);
-        return;
+        return 0;
     }
     mc_set_bool(imp, "setIsResetSync:", 0);
     mc_set_bool(imp, "setIsSagaEnabled:", 0);
@@ -356,41 +368,55 @@ static void mc_sync_import(void) {
     mc_set_bool(imp, "setPlaylistsAreLibraryOwnedContent:", 0);
     mc_set_bool(imp, "setIsPendingMatch:", 0);
     mc_set_bool(imp, "setIsServerImport:", 0);
-    void* svc = mc_msg0(mc_msg0(c_service, "alloc"), "init");
+    void* svc = 0;
+    g_sync_svc_owned = 0;
+    if (mc_responds(c_service, "sharedMediaLibraryService")) {
+        svc = mc_msg0(c_service, "sharedMediaLibraryService");
+    } else {
+        svc = mc_msg0(mc_msg0(c_service, "alloc"), "init");
+        g_sync_svc_owned = 1;
+    }
     if (!svc) {
-        mc_log("sync: cannot create MLMediaLibraryService");
+        snprintf(g_sync_error, sizeof g_sync_error, "%s", "cannot create MLMediaLibraryService");
+        mc_sync_status("failed", 0, 0);
         mc_msg0(imp, "release");
         if (pool) mc_msg0(pool, "drain");
-        unlink(plist);
-        return;
+        return 0;
     }
-    usleep(1000000);
-    int attempts = 0;
-    for (; attempts < 3; ++attempts) {
-        g_sync_done = 0;
-        g_sync_ok = 0;
+    g_sync_done = 0;
+    g_sync_ok = 0;
+    g_sync_svc = svc;
+    g_sync_imp = imp;
+    mc_sync_status("started", 0, 1);
 #if defined(__clang__)
-        McSyncCompletion done = ^(void* result, void* error) {
-            g_sync_ok = (error == 0);
-            g_sync_done = 1;
-        };
+    McSyncCompletion done = ^(void* result, void* error) {
+        g_sync_ok = (error == 0);
+        g_sync_done = 1;
+        if (error) {
+            g_sync_error_code = (long long)((long long (*)(void*, void*))objc_msgSend)(error, sel_registerName("code"));
+            void* desc = mc_msg0(error, "localizedDescription");
+            if (desc) {
+                const char* s = ((const char* (*)(void*, void*))objc_msgSend)(desc, sel_registerName("UTF8String"));
+                if (s) snprintf(g_sync_error, sizeof g_sync_error, "%s", s);
+            }
+        }
+        mc_sync_status(g_sync_ok ? "ok" : "failed", g_sync_ok, 1);
+        if (g_sync_svc && g_sync_svc_owned) mc_msg0(g_sync_svc, "release");
+        g_sync_svc = 0;
+        if (g_sync_imp) { mc_msg0(g_sync_imp, "release"); g_sync_imp = 0; }
+    };
 #else
-        McSyncCompletion done = 0;
+    McSyncCompletion done = 0;
 #endif
-        ((void (*)(void*, void*, void*, int, void*, McSyncCompletion))objc_msgSend)(
-            svc, sel_registerName("performImport:fromSource:withProgressBlock:completionHandler:"),
-            imp, 5, 0, done);
-        for (int i = 0; i < 300 && !g_sync_done; ++i) usleep(100000);   // 30 s per attempt
-        if (g_sync_done && g_sync_ok) break;
-        usleep(1000000);
-    }
-    char msg[120];
-    snprintf(msg, sizeof msg, "sync: done=%d ok=%d attempts=%d", g_sync_done, g_sync_ok, attempts + 1);
-    mc_log(msg);
-    unlink(plist);
-    mc_msg0(svc, "release");
-    mc_msg0(imp, "release");
+    ((void (*)(void*, void*, void*, unsigned long long, void*, McSyncCompletion))objc_msgSend)(
+        svc, sel_registerName("performImport:fromSource:withProgressBlock:completionHandler:"),
+        imp, 5ULL, 0, done);
+    // Do not hold the import dialog for the daemon's whole import. Give it a short head start; if it is still running,
+    // the helper reports done and the daemon finishes in the background. The completion block keeps svc/imp alive.
+    for (int i = 0; i < 30 && !g_sync_done; ++i) usleep(100000);   // at most 3 s
     if (pool) mc_msg0(pool, "drain");
+    if (g_sync_done) unlink(plist);
+    return (g_sync_done && g_sync_ok) ? 1 : 0;
 }
 
 // Compute item_extra.integrity with a local ML3DatabaseConnection before medialibraryd starts. If the daemon starts
@@ -575,8 +601,8 @@ static void mc_handle_request(const char* id) {
     if (done) mc_populate_tracks();
     if (done) mc_update_integrity_local();
     mc_start_services(plist, plist[0] != 0);
-    if (done) mc_sync_import();
     if (done) mc_generate_artwork();
+    if (done) mc_sync_import();
     if (done) mc_status("done", id, "Music library updated; open Music");
     else mc_status("failed", id, "the host did not finish the import");
     unlink(DIRP "/music-import-request");
@@ -596,6 +622,7 @@ void music_coord_init(void) {
     unlink(DIRP "/music-helper-ready");
     unlink(DIRP "/music-moves");
     unlink(DIRP "/music-populate");
+    unlink("/private/var/mobile/Media/iTunes_Control/Sync/Media/Sync_00000000.plist");
     DIR* d = opendir(DIRP "/music-inbox");
     if (d) {
         for (struct dirent* e; (e = readdir(d));) {
