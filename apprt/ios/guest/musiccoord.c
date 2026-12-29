@@ -309,6 +309,90 @@ static void mc_populate_tracks(void) {
     unlink(DIRP "/music-populate");
 }
 
+static volatile int g_sync_done;
+static volatile int g_sync_ok;
+#if defined(__clang__)
+typedef void (^McSyncCompletion)(void*, void*);
+#else
+typedef void* McSyncCompletion;
+#endif
+
+static void mc_set_bool(void* obj, const char* sel, int value) {
+    if (mc_responds(obj, sel)) ((void (*)(void*, void*, int))objc_msgSend)(obj, sel_registerName(sel), value);
+}
+
+// Ask the running medialibraryd to run its own iTunes-sync import session for the staged Sync_*.plist. The host has
+// already written the direct database rows and the audio files. Each insert_track carries our item_pid as pid and
+// item_store.sync_id matches it, so ML3ImportSession updates the existing row; after the commit the daemon's
+// _recoverExistingAsset:forTrackId: checks /var/mobile/Media/<location> and calls populateLocationPropertiesWithPath:.
+static void mc_sync_import(void) {
+    const char* plist = "/private/var/mobile/Media/iTunes_Control/Sync/Media/Sync_00000000.plist";
+    if (!mc_exists(plist)) return;
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
+    void* ml = dlopen("/System/Library/PrivateFrameworks/MusicLibrary.framework/MusicLibrary", 1);
+    void* c_service = objc_getClass("MLMediaLibraryService");
+    void* c_import = objc_getClass("ML3MutableDatabaseImport");
+    void* c_nsstr = objc_getClass("NSString");
+    void* c_pool = objc_getClass("NSAutoreleasePool");
+    if (!ml || !c_service || !c_import || !c_nsstr) {
+        mc_log("sync: MusicLibrary classes unavailable");
+        unlink(plist);
+        return;
+    }
+    void* pool = c_pool ? mc_msg0(mc_msg0(c_pool, "alloc"), "init") : 0;
+    void* dbpath = mc_msg1(c_nsstr, "stringWithUTF8String:", "/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
+    void* alloc = mc_msg0(c_import, "alloc");
+    void* imp = alloc ? ((void* (*)(void*, void*, void*, void*, void*))objc_msgSend)(
+        alloc, sel_registerName("initWithLibraryPath:trackData:playlistData:"), dbpath, 0, 0) : 0;
+    if (!imp) {
+        mc_log("sync: cannot create database import");
+        if (pool) mc_msg0(pool, "drain");
+        unlink(plist);
+        return;
+    }
+    mc_set_bool(imp, "setIsResetSync:", 0);
+    mc_set_bool(imp, "setIsSagaEnabled:", 0);
+    mc_set_bool(imp, "setTracksAreLibraryOwnedContent:", 0);
+    mc_set_bool(imp, "setPlaylistsAreLibraryOwnedContent:", 0);
+    mc_set_bool(imp, "setIsPendingMatch:", 0);
+    mc_set_bool(imp, "setIsServerImport:", 0);
+    void* svc = mc_msg0(mc_msg0(c_service, "alloc"), "init");
+    if (!svc) {
+        mc_log("sync: cannot create MLMediaLibraryService");
+        mc_msg0(imp, "release");
+        if (pool) mc_msg0(pool, "drain");
+        unlink(plist);
+        return;
+    }
+    usleep(1000000);
+    int attempts = 0;
+    for (; attempts < 3; ++attempts) {
+        g_sync_done = 0;
+        g_sync_ok = 0;
+#if defined(__clang__)
+        McSyncCompletion done = ^(void* result, void* error) {
+            g_sync_ok = (error == 0);
+            g_sync_done = 1;
+        };
+#else
+        McSyncCompletion done = 0;
+#endif
+        ((void (*)(void*, void*, void*, int, void*, McSyncCompletion))objc_msgSend)(
+            svc, sel_registerName("performImport:fromSource:withProgressBlock:completionHandler:"),
+            imp, 5, 0, done);
+        for (int i = 0; i < 300 && !g_sync_done; ++i) usleep(100000);   // 30 s per attempt
+        if (g_sync_done && g_sync_ok) break;
+        usleep(1000000);
+    }
+    char msg[120];
+    snprintf(msg, sizeof msg, "sync: done=%d ok=%d attempts=%d", g_sync_done, g_sync_ok, attempts + 1);
+    mc_log(msg);
+    unlink(plist);
+    mc_msg0(svc, "release");
+    mc_msg0(imp, "release");
+    if (pool) mc_msg0(pool, "drain");
+}
+
 // Compute item_extra.integrity with a local ML3DatabaseConnection before medialibraryd starts. If the daemon starts
 // first, it can clear a track's location while integrity is still NULL.
 static void mc_update_integrity_local(void) {
@@ -491,6 +575,7 @@ static void mc_handle_request(const char* id) {
     if (done) mc_populate_tracks();
     if (done) mc_update_integrity_local();
     mc_start_services(plist, plist[0] != 0);
+    if (done) mc_sync_import();
     if (done) mc_generate_artwork();
     if (done) mc_status("done", id, "Music library updated; open Music");
     else mc_status("failed", id, "the host did not finish the import");

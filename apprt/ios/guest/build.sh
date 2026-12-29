@@ -46,7 +46,7 @@ sed -e 's/armv7-ios/arm64-ios/g' "$here/libobjc.tbd" > "$o64/libobjc.tbd"
 xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fno-stack-protector \
   -DWRAP_CHILD='"/usr/local/bin/musicimportd"' "$here/syslogd-wrap.c" "$here/start64.s" \
   -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/syslogd-wrap-arm64"
-xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fno-stack-protector \
+xcrun -sdk iphoneos clang -target arm64-apple-ios7.0 -isysroot /dev/null -nostdlib -O2 -w -fblocks -fno-stack-protector \
   "$here/musicimportd.c" "$here/musiccoord.c" "$here/start64.s" -L"$o64" -lSystem -lobjc -Wl,-e,start -o "$out/musicimportd-arm64"
 rm -rf "$o64"
 ldid -S"$here/appinstalld.entitlements" "$out/musicimportd-arm64"

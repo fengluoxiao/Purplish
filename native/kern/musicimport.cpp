@@ -257,6 +257,140 @@ extern "C" int purplish_music_status(const char* root, const char* overlay, char
     return 0;
 }
 
+// The iOS 7-10 daemon imports tracks through its own ML3ImportSession when MLMediaLibraryService is asked to
+// performImport:fromSource:5. We keep the direct database rows (so titles and artwork are immediately visible) and
+// also stage an insert_track operation per song. The import session matches our item_store.sync_id (= item_pid) and
+// updates the existing row, then _recoverExistingAsset:forTrackId: checks /var/mobile/Media/<location> and calls
+// populateLocationPropertiesWithPath: on the track. That is the step that makes the file playable.
+static std::string xml_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+            case '&': o += "&amp;"; break;
+            case '<': o += "&lt;"; break;
+            case '>': o += "&gt;"; break;
+            case '"': o += "&quot;"; break;
+            case '\'': o += "&apos;"; break;
+            default: o += (char)c; break;
+        }
+    }
+    return o;
+}
+
+static std::string sync_track_xml(const kern::musicdb::Track& t, const kern::musicdb::ImportedTrack& imp) {
+    std::string x;
+    auto key = [&](const char* k) { x += "<key>"; x += k; x += "</key>"; };
+    auto str = [&](const char* k, const std::string& v) {
+        if (v.empty()) return;
+        key(k); x += "<string>"; x += xml_escape(v); x += "</string>\n";
+    };
+    auto num = [&](const char* k, long long v) {
+        key(k); x += "<integer>"; x += std::to_string(v); x += "</integer>\n";
+    };
+    auto real = [&](const char* k, double v) {
+        key(k); x += "<real>"; x += std::to_string(v); x += "</real>\n";
+    };
+    auto boolean = [&](const char* k, bool v) {
+        key(k); x += v ? "<true/>\n" : "<false/>\n";
+    };
+    std::string format;
+    long long codec = 0;
+    if (t.extension == "mp3") { format = "MP3"; codec = 0x2e6d7033LL; }
+    else if (t.extension == "m4a" || t.extension == "m4b") { format = "m4a"; codec = 0x6d703461LL; }
+
+    x += "<dict>\n";
+    key("operation"); x += "<string>insert_track</string>\n";
+    key("pid"); x += "<integer>"; x += std::to_string(imp.item_pid); x += "</integer>\n";
+    key("location"); x += "<string>"; x += xml_escape("iTunes_Control/Music/" + t.location); x += "</string>\n";
+    key("file_size"); x += "<integer>"; x += std::to_string(t.file_size); x += "</integer>\n";
+
+    key("item"); x += "<dict>\n";
+    str("title", t.title);
+    str("artist", t.artist);
+    str("album", t.album);
+    str("genre", t.genre);
+    str("album_artist", t.album_artist);
+    str("sort_name", t.title);
+    str("sort_artist", t.artist);
+    str("sort_album", t.album);
+    str("sort_album_artist", t.album_artist);
+    num("track_number", t.track);
+    num("track_count", t.track_count);
+    num("disc_number", t.disc);
+    num("disc_count", t.disc_count);
+    num("total_time_ms", t.duration_ms);
+    num("year", t.year);
+    boolean("is_song", true);
+    boolean("is_compilation", false);
+    boolean("remember_bookmark", false);
+    boolean("exclude_from_shuffle", false);
+    boolean("show_composer", false);
+    num("content_rating", 0);
+    if (!format.empty()) {
+        str("format", format);
+        num("codec_type", codec);
+        num("codec_subtype", 0);
+        num("data_kind", 0);
+        boolean("has_video", false);
+    }
+    if (imp.artwork_cache_id > 0) num("artwork_cache_id", imp.artwork_cache_id);
+    x += "</dict>\n";
+
+    key("item_stats"); x += "<dict>\n";
+    boolean("has_been_played", false);
+    num("play_count_user", 0);
+    num("play_count_recent", 0);
+    num("skip_count_user", 0);
+    num("skip_count_recent", 0);
+    num("bookmark_time_ms", 0);
+    num("user_rating", 0);
+    x += "</dict>\n";
+
+    key("avformat_info"); x += "<dict>\n";
+    num("audio_format", t.audio_format);
+    num("bit_rate", t.bit_rate);
+    real("sample_rate", (double)t.sample_rate);
+    num("duration", t.duration_frames);
+    num("gapless_heuristic_info", t.gapless_heuristic);
+    num("gapless_encoding_delay", t.gapless_delay);
+    num("gapless_encoding_drain", t.gapless_drain);
+    num("gapless_last_frame_resynch", t.gapless_resynch);
+    num("volume_normalization_energy", 0);
+    x += "</dict>\n";
+
+    x += "</dict>\n";
+    return x;
+}
+
+static bool write_sync_plist(const char* root, const char* overlay, const std::string& home,
+                             const std::vector<kern::musicdb::Track>& metas,
+                             const std::vector<kern::musicdb::ImportedTrack>& imported,
+                             std::string& error) {
+    if (metas.size() != imported.size()) {
+        error = "the music import returned an unexpected track count";
+        return false;
+    }
+    std::string xml;
+    xml += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    xml += "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n";
+    xml += "<plist version=\"1.0\">\n<dict>\n<key>operations</key>\n<array>\n";
+    for (size_t i = 0; i < metas.size(); ++i) xml += sync_track_xml(metas[i], imported[i]);
+    xml += "</array>\n</dict>\n</plist>\n";
+
+    const std::string sync = home + "/iTunes_Control/Sync";
+    const std::string media = sync + "/Media";
+    purplish_fs_mkdir(root, overlay, sync.c_str());
+    purplish_fs_mkdir(root, overlay, media.c_str());
+    const std::string path = media + "/Sync_00000000.plist";
+    int e = purplish_fs_write(root, overlay, path.c_str(), xml.data(), xml.size());
+    if (e != 0) {
+        error = std::strerror(e);
+        return false;
+    }
+    return true;
+}
+
 static int music_import_common(const char* root, const char* overlay, const char* os_version,
                                const PurplishMusicTrack* tracks, int count,
                                char* report, size_t report_len, bool hot) {
@@ -508,9 +642,15 @@ static int music_import_common(const char* root, const char* overlay, const char
         }
     }
 
-    // The direct database import now writes base_location.path = iTunes_Control/Music and item_extra.location =
-    // Fxx/file, so ML3Track absoluteFilePath resolves. Do not call populateLocationPropertiesWithPath: from the
-    // helper: it clears the location when its file check fails and it does not fill item_playback.format/codec_type.
+    // The direct database rows make the songs visible, but medialibraryd owns the final asset location and playback
+    // metadata. For a running import, stage an iTunes-sync insert_track plist and let the daemon's own
+    // ML3ImportSession update the existing rows (matched by item_store.sync_id = item_pid) and recover the asset
+    // with populateLocationPropertiesWithPath:.
+    if (hot) {
+        std::string sync_error;
+        if (!write_sync_plist(root, overlay, home, metas, imported, sync_error))
+            rep.line("Could not write the Music import operation: " + sync_error);
+    }
 
     rep.line("Added " + std::to_string(metas.size()) + (metas.size() == 1 ? " song." : " songs."));
     if (artwork_failed) rep.line("Some album covers could not be copied.");

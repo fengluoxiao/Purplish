@@ -789,7 +789,7 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
             sv["search_album_artist"] = Value::integer(o_album_artist);
             if (!insert_row(db, "item_search", search_cols, sv, error)) { ok = false; break; }
         }
-        imported_out.push_back({ipid, t.location});
+        imported_out.push_back({ipid, t.location, art_track});
     }
 
     if (ok) {

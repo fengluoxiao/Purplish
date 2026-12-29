@@ -28,6 +28,7 @@ struct ArtworkCopy {
 struct ImportedTrack {
     long long item_pid = 0;
     std::string location;        // relative to iTunes_Control/Music, e.g. "F00/1A2B3C4D.mp3"
+    long long artwork_cache_id = 0;
 };
 
 // Opens the SQLite file and inserts the tracks in one transaction. On failure the database is left unchanged and
