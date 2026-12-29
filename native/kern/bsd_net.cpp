@@ -139,24 +139,11 @@ void note_peer(Kernel& k, int hfd) {
     g_peer[so] = {k.task().pid, k.task().euid, k.task().egid};
 }
 // LOCAL_PEERCRED (1) / LOCAL_PEERPID (2) at SOL_LOCAL (0). False: not ours, use the host answer.
-// lockdownd's USB endpoint is its own AF_UNIX listener (/var/run/lockdown.sock), and it treats a peer with
-// PID 0 as the kernel USB mux (only that connection type may Pair). The guest's helper is a normal
-// user-space process, so a connection to this one socket is presented as the kernel peer; its services
-// then use the normal TCP ports. This is the minimal virtual USB/usbmux bridge for Pair/StartSession.
-bool lockdownd_unix(int hfd) {
-    sockaddr_un u{}; socklen_t l = sizeof u;
-    if (hostio::getsockname(hfd, (sockaddr*)&u, &l) != 0 || u.sun_family != AF_UNIX) return false;
-    std::string p(u.sun_path);
-    const char k[] = "lockdown.sock";
-    return p.size() >= sizeof k - 1 && p.compare(p.size() - (sizeof k - 1), sizeof k - 1, k) == 0;
-}
 bool peer_opt(Kernel& k, int hfd, uint32_t opt, uint32_t optval, uint32_t optlen_p) {
     uint64_t conn = 0;
     if (!host_sockinfo(hfd, nullptr, &conn) || !conn) return false;
     PeerCred pc;
-    if (lockdownd_unix(hfd) && k.task().exe.find("lockdownd") != std::string::npos) {
-        pc = {0, 0, 0};
-    } else {
+    {
         std::lock_guard<std::mutex> g(g_peer_mu);
         auto it = g_peer.find(conn);
         if (it == g_peer.end()) return false;
@@ -368,6 +355,23 @@ Ret sys_getsockopt(Kernel& k, const uint32_t* a) {
     int s = k.hfd(a[0]);
     if (s < 0) return Ret::fail(EBADF);
     if (a[1] == 0 && (a[2] == 1 || a[2] == 2) && peer_opt(k, s, a[2], a[3], a[4])) return Ret::ok(0);
+    // lockdownd treats a loopback TCP connection as the kernel USB mux (connection type 1, the only type
+    // that may Pair) when this private TCP option reports PID 0. The host has no such option; present the
+    // helper's loopback connection to the guest lockdownd as the kernel peer. Without it Pair is type 2
+    // (Wi-Fi) and lockdownd closes the connection.
+    if (a[1] == 6 && a[2] == 0x204 && k.task().exe.find("lockdownd") != std::string::npos) {
+        sockaddr_storage peer{}; socklen_t pl = sizeof peer;
+        bool loop = hostio::getpeername(s, (sockaddr*)&peer, &pl) == 0 &&
+            ((peer.ss_family == AF_INET && (ntohl(((sockaddr_in*)&peer)->sin_addr.s_addr) >> 24) == 127) ||
+             (peer.ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((sockaddr_in6*)&peer)->sin6_addr)));
+        if (loop) {
+            int32_t zero = 0;
+            socklen_t cap = a[4] ? k.mem().r32(a[4]) : 0;
+            if (a[3] && cap >= 4) k.mem().write(a[3], &zero, 4);
+            if (a[4]) k.mem().w32(a[4], 4);
+            return Ret::ok(0);
+        }
+    }
     socklen_t l = a[4] ? k.mem().r32(a[4]) : 0;
     if (a[1] == 0xffff && a[2] == gabi::SO_NOSIGPIPE_) {   // the guest's own setting, not the host's forced 1
         int32_t v = nosigpipe_get(s) ? 1 : 0;

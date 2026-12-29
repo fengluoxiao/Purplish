@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::afc::AfcClient;
-use idevice::provider::IdeviceProvider;
+use idevice::provider::TcpProvider;
 use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite};
 use lofty::prelude::*;
 use lofty::probe::Probe;
@@ -345,7 +345,7 @@ async fn upload_and_verify(afc: &mut AfcClient, local: &Path, remote_tmp: &str) 
 }
 
 /// Imports the tracks through ATC/AFC. Returns (imported, failed).
-pub async fn sync_tracks(provider: &dyn IdeviceProvider, local_tracks: &[LocalTrack]) -> Result<(usize, usize)> {
+pub async fn sync_tracks(provider: &TcpProvider, local_tracks: &[LocalTrack]) -> Result<(usize, usize)> {
     ensure!(!local_tracks.is_empty(), "no songs selected");
     ensure!(local_tracks.len() < 500, "maximum 499 songs per sync");
     let mut afc = AfcClient::connect(provider).await.context("open AFC")?;
