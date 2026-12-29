@@ -152,13 +152,23 @@ fn uuid_like() -> String {
     }
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+    // lockdownd's verify_pair_record converts the HostID to a UUID and compares the canonical
+    // (uppercase) string with the one we sent; a lowercase UUID is rejected.
+    format!("{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
 }
 
 async fn ensure_pairing() -> Result<PairingFile> {
     if Path::new(PAIRING).exists() {
-        return PairingFile::read_from_file(PAIRING).map_err(|e| anyhow!("pairing file: {e}"));
+        match PairingFile::read_from_file(PAIRING) {
+            Ok(p) => {
+                let canonical = |s: &str| s == s.to_ascii_uppercase().as_str();
+                if canonical(&p.host_id) && canonical(&p.system_buid) { return Ok(p); }
+                // An older build wrote a lowercase HostID; lockdownd rejects it. Pair again.
+                let _ = fs::remove_file(PAIRING);
+            }
+            Err(_) => { let _ = fs::remove_file(PAIRING); }
+        }
     }
     // Pair with the guest's own lockdownd over its TCP listener. This is the normal host Pair flow: iOS shows
     // a Trust dialog; after the user accepts, lockdownd stores the pair record and we keep it in the overlay.
