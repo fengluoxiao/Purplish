@@ -302,76 +302,10 @@ static int mc_responds(void* obj, const char* sel) {
     return responds(obj, sel_registerName("respondsToSelector:"), sel_registerName(sel)) & 0xff;
 }
 
-// The host writes <item_pid>\t<absolute_audio_path> for each new track. This is the asset-landing step the phone's
-// iTunes sync uses; it fills the playback format/codec, integrity and location properties a direct insert lacks.
+// The direct database import now writes the canonical base_location.path and item_extra.location, so
+// ML3Track absoluteFilePath resolves without this step. Do not call populateLocationPropertiesWithPath::
+// it clears the location when its file check fails, and it does not fill item_playback.format/codec_type.
 static void mc_populate_tracks(void) {
-    static char buf[256 * 1024];
-    int fd = open(DIRP "/music-populate", 0);
-    if (fd < 0) return;
-    long n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) { unlink(DIRP "/music-populate"); return; }
-    buf[n] = 0;
-    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1);
-    void* ml = dlopen("/System/Library/PrivateFrameworks/MusicLibrary.framework/MusicLibrary", 1);
-    void* c_lib = objc_getClass("ML3MusicLibrary");
-    void* c_track = objc_getClass("ML3Track");
-    void* c_nsstr = objc_getClass("NSString");
-    void* c_pool = objc_getClass("NSAutoreleasePool");
-    if (!ml || !c_lib || !c_track || !c_nsstr) {
-        mc_log("populate: MusicLibrary classes unavailable");
-        unlink(DIRP "/music-populate");
-        return;
-    }
-    void* pool = c_pool ? mc_msg0(mc_msg0(c_pool, "alloc"), "init") : 0;
-    void* dbpath = mc_msg1(c_nsstr, "stringWithUTF8String:", "/var/mobile/Media/iTunes_Control/iTunes/MediaLibrary.sqlitedb");
-    void* lib = 0;
-    if (dbpath && mc_responds(c_lib, "alloc")) {
-        void* alloc = mc_msg0(c_lib, "alloc");
-        if (alloc && mc_responds(alloc, "initWithPath:")) lib = mc_msg1(alloc, "initWithPath:", dbpath);
-    }
-    if (!lib) {
-        mc_log("populate: cannot open ML3MusicLibrary");
-        if (pool) mc_msg0(pool, "drain");
-        unlink(DIRP "/music-populate");
-        return;
-    }
-    int ok = 0, failed = 0;
-    char* line = buf;
-    while (line && *line) {
-        char* nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        long long pid = 0;
-        char* p = line;
-        while (*p >= '0' && *p <= '9') { pid = pid * 10 + (*p - '0'); p++; }
-        if (*p == '\t') p++;
-        if (pid > 0 && *p) {
-            void* track = 0;
-            if (mc_responds(c_track, "newWithPersistentID:inLibrary:")) {
-                track = ((void* (*)(void*, void*, long long, void*))objc_msgSend)(
-                    c_track, sel_registerName("newWithPersistentID:inLibrary:"), pid, lib);
-            }
-            if (track && mc_responds(track, "populateLocationPropertiesWithPath:")) {
-                void* path = mc_msg1(c_nsstr, "stringWithUTF8String:", p);
-                if (path) {
-                    mc_msg1(track, "populateLocationPropertiesWithPath:", path);
-                    ok++;
-                } else {
-                    failed++;
-                }
-            } else {
-                failed++;
-            }
-            if (track) mc_msg0(track, "release");
-        }
-        line = nl ? nl + 1 : 0;
-    }
-    usleep(500000);
-    char msg[100];
-    snprintf(msg, sizeof msg, "populate: %d ok, %d failed", ok, failed);
-    mc_log(msg);
-    if (mc_responds(lib, "release")) mc_msg0(lib, "release");
-    if (pool) mc_msg0(pool, "drain");
     unlink(DIRP "/music-populate");
 }
 

@@ -508,17 +508,9 @@ static int music_import_common(const char* root, const char* overlay, const char
         }
     }
 
-    // The helper calls ML3Track populateLocationPropertiesWithPath: for each new track before starting medialibraryd.
-    // That is the same asset-landing step the phone's iTunes sync uses; it fills the playback format/codec, integrity
-    // and location properties a direct database insert leaves incomplete.
-    if (hot && !imported.empty()) {
-        const std::string populate = purplish + "/music-populate";
-        std::string body;
-        for (const auto& it : imported)
-            body += std::to_string(it.item_pid) + "\t" + home + "/iTunes_Control/Music/" + it.location + "\n";
-        int pe = purplish_fs_write(root, overlay, populate.c_str(), body.data(), body.size());
-        if (pe != 0) rep.line("Could not write the track populate manifest: " + std::string(std::strerror(pe)));
-    }
+    // The direct database import now writes base_location.path = iTunes_Control/Music and item_extra.location =
+    // Fxx/file, so ML3Track absoluteFilePath resolves. Do not call populateLocationPropertiesWithPath: from the
+    // helper: it clears the location when its file check fails and it does not fill item_playback.format/codec_type.
 
     rep.line("Added " + std::to_string(metas.size()) + (metas.size() == 1 ? " song." : " songs."));
     if (artwork_failed) rep.line("Some album covers could not be copied.");
@@ -619,8 +611,7 @@ static int music_queue_direct(const char* root, const char* overlay, const char*
     const std::string errorf = purplish + "/music-import-error";
     const std::string status = purplish + "/music-status";
     const std::string moves_file = purplish + "/music-moves";
-    const std::string populate_file = purplish + "/music-populate";
-    for (const std::string& p : {request, ready, done, errorf, status, moves_file, populate_file}) purplish_fs_remove(root, overlay, p.c_str());
+    for (const std::string& p : {request, ready, done, errorf, status, moves_file}) purplish_fs_remove(root, overlay, p.c_str());
 
     const std::string id = hex_name();
     if (!write_guest_atomic(root, overlay, request, id + "\n")) {
@@ -751,7 +742,8 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
     const char* q = "SELECT e.title, i.in_my_library, i.remote_location_id, "
                     "(SELECT count(*) FROM item_store s WHERE s.item_pid=i.item_pid), e.location_kind_id, "
                     "(SELECT audio_format FROM item_playback p WHERE p.item_pid=i.item_pid), "
-                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid), e.location, e.file_size, "
+                    "(SELECT duration FROM item_playback p WHERE p.item_pid=i.item_pid), "
+                    "(IFNULL((SELECT b.path FROM base_location b WHERE b.base_location_id=i.base_location_id), '') || '/' || e.location), e.file_size, "
                     "length(e.integrity), (SELECT bit_rate FROM item_playback p WHERE p.item_pid=i.item_pid), "
                     "(SELECT sample_rate FROM item_playback p WHERE p.item_pid=i.item_pid) "
                     "FROM item i JOIN item_extra e ON e.item_pid=i.item_pid "
@@ -775,7 +767,7 @@ extern "C" int purplish_music_summary(const char* root, const char* overlay, cha
             const long long sample_rate = sqlite3_column_type(st, 11) == SQLITE_NULL ? -1 : (long long)sqlite3_column_double(st, 11);
             std::string audio_state = "location empty";
             if (!location.empty()) {
-                const std::string full = "/private/var/mobile/Media/iTunes_Control/Music/" + location;
+                const std::string full = "/private/var/mobile/Media/" + location;
                 const size_t slash = full.rfind('/');
                 uint64_t gsize = 0;
                 if (slash == std::string::npos ||

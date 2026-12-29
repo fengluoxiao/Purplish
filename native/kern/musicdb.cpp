@@ -317,15 +317,17 @@ bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, 
         return false;
     }
     const std::string needle = "iTunes_Control/Music";
-    bool found = false, have_zero = false, have_any = false;
-    long long zero_id = 0, any_id = 0;
+    bool found = false, have_empty = false;
+    long long empty_id = 0;
     while (sqlite3_step(st) == SQLITE_ROW) {
         const long long id = sqlite3_column_int64(st, 0);
         const unsigned char* p = sqlite3_column_text(st, 1);
         std::string path = p ? (const char*)p : "";
         while (!path.empty() && path.back() == '/') path.pop_back();
-        if (!have_any) { any_id = id; have_any = true; }
-        if (id == 0) { zero_id = id; have_zero = true; }
+        if (path.empty()) {
+            if (!have_empty) { have_empty = true; empty_id = id; }
+            continue;
+        }
         if (path == needle || (path.size() > needle.size() && path.compare(path.size() - needle.size(), needle.size(), needle) == 0 &&
                                path[path.size() - needle.size() - 1] == '/')) {
             out = id;
@@ -334,14 +336,34 @@ bool find_base_location(sqlite3* db, std::vector<Column>& cols, long long& out, 
         }
     }
     sqlite3_finalize(st);
-    if (found) return true;
-    if (have_zero) { out = zero_id; return true; }
-    if (have_any) { out = any_id; return true; }
+    if (found) {
+        // Old tracks may still point at an empty base_location row; repair those too.
+        sqlite3_exec(db, "UPDATE base_location SET path='iTunes_Control/Music' WHERE path IS NULL OR path=''", nullptr, nullptr, nullptr);
+        return true;
+    }
+    // ML3Track absoluteFilePath builds /var/mobile/Media + base_location.path + '/' + item_extra.location.
+    // A base_location row with an empty path (our earlier direct inserts created (0, '')) makes the file path
+    // /var/mobile/Media//F00/name, so medialibraryd's integrity check cannot find the file and clears the location.
+    // Repair that row instead of leaving it empty; older tracks that point at it start working too.
+    if (have_empty) {
+        const std::string sql = "UPDATE base_location SET path='iTunes_Control/Music' WHERE path IS NULL OR path=''";
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+            error = std::string("base_location: ") + sqlite3_errmsg(db);
+            return false;
+        }
+        out = empty_id;
+        return true;
+    }
+    long long next = 0;
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(base_location_id), -1) + 1 FROM base_location", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) next = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
     std::map<std::string, Value> v;
-    v["base_location_id"] = Value::integer(0);
+    v["base_location_id"] = Value::integer(next);
     v["path"] = Value::text("iTunes_Control/Music");
     if (!insert_row(db, "base_location", cols, v, error)) return false;
-    out = 0;
+    out = next;
     return true;
 }
 
