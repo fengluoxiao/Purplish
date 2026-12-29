@@ -327,6 +327,9 @@ static std::string sync_track_xml(const kern::musicdb::Track& t, const kern::mus
     boolean("exclude_from_shuffle", false);
     boolean("show_composer", false);
     num("content_rating", 0);
+    real("relative_volume", 0.0);
+    real("start_time_ms", 0.0);
+    real("stop_time_ms", 0.0);
     if (!format.empty()) {
         str("format", format);
         num("codec_type", codec);
@@ -830,8 +833,11 @@ extern "C" int purplish_music_queue(const char* root, const char* overlay, const
                                     const PurplishMusicTrack* tracks, int count,
                                     char* report, size_t report_len) {
     const int major = os_version ? std::atoi(os_version) : 0;
-    if (major >= 7) return music_queue_direct(root, overlay, os_version, tracks, count, report, report_len);
-    return music_queue_store(root, overlay, os_version, tracks, count, report, report_len);
+    // iOS 5 and later: queue the songs through StoreServices and let itunesstored/the system Music importer write
+    // the library. Direct MediaLibrary.sqlitedb writes are not an official import path and the daemon later clears
+    // the location; keep the direct path only for the old iPod-library versions.
+    if (major >= 5) return music_queue_store(root, overlay, os_version, tracks, count, report, report_len);
+    return music_queue_direct(root, overlay, os_version, tracks, count, report, report_len);
 }
 
 // Read-only summary of the running library, for the Import Music result: the count and the newest items with their

@@ -559,6 +559,10 @@ bool import_tracks(const std::string& db_path, const std::vector<Track>& tracks,
         pv["gapless_encoding_drain"] = Value::integer(t.gapless_drain);
         pv["gapless_last_frame_resynch"] = Value::integer(t.gapless_resynch);
         pv["volume_normalization_energy"] = Value::integer(0);
+        pv["relative_volume"] = Value::real(0.0);
+        pv["start_time_ms"] = Value::real(0.0);
+        pv["stop_time_ms"] = Value::real(0.0);
+        pv["progression_direction"] = Value::integer(0);
         return insert_row(db, "item_playback", playback_cols, pv, error);
     };
 

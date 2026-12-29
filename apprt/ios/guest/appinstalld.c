@@ -836,7 +836,7 @@ int main(void) {
     if (music_only) music_coord_init();
 
     for (;;) {
-        if (music_only) { music_coord_poll(); usleep(250000); continue; }
+        if (music_only) { music_poll(); usleep(250000); continue; }
         music_poll();
         char name[256] = "";
         // JailbreakMe: the host unpacked the Cydia bootstrap into the overlay (apprt/shared/jbme_install.h) and left

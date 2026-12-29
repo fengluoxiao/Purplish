@@ -324,32 +324,15 @@ private enum NativeMusicImport {
         }
         var text = String(cString: report)
         if n < 0 { return Result(fatal: text.isEmpty ? "Could not import music." : text) }
-        let major = Int(osVersion.split(separator: ".").first.map(String.init) ?? "0") ?? 0
         if hot {
             var statusText = ""
-            if major >= 7 {
-                // The native call waited for the helper to reload medialibraryd; read its final line (and poll a
-                // little in case the helper is still writing it).
-                let deadline = Date().addingTimeInterval(5)
-                while true {
-                    var status = [CChar](repeating: 0, count: 512)
-                    if purplish_music_status(root, overlay, &status, status.count) == 0 {
-                        let s = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
-                            .replacingOccurrences(of: "\t", with: " ")
-                        if !s.isEmpty { statusText = s }
-                        if s.hasPrefix("done") || s.hasPrefix("failed") { break }
-                    }
-                    if Date() >= deadline { break }
-                    Thread.sleep(forTimeInterval: 0.25)
-                }
-            } else {
-                // iOS 5/6 still use the StoreServices inbox queue; give the helper a moment to pick the songs up.
-                Thread.sleep(forTimeInterval: 1.0)
-                var status = [CChar](repeating: 0, count: 512)
-                if purplish_music_status(root, overlay, &status, status.count) == 0 {
-                    statusText = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "\t", with: " ")
-                }
+            // StoreServices queues the songs and the system imports them asynchronously; give the helper a moment to
+            // pick them up, then show its status and the library summary.
+            Thread.sleep(forTimeInterval: 1.0)
+            var status = [CChar](repeating: 0, count: 512)
+            if purplish_music_status(root, overlay, &status, status.count) == 0 {
+                statusText = String(cString: status).trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\t", with: " ")
             }
             if !statusText.isEmpty { text += "\nMusic helper: " + statusText }
             var summary = [CChar](repeating: 0, count: 4096)
@@ -357,7 +340,6 @@ private enum NativeMusicImport {
                 let s = String(cString: summary).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty { text += "\n" + s }
             }
-            if major >= 7 { return Result(added: Int(n), report: text, fatal: nil) }
             return Result(queued: Int(n), report: text, fatal: nil)
         }
         return Result(added: Int(n), report: text, fatal: nil)
