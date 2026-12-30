@@ -191,6 +191,24 @@ tokio (MIT), rustls (Apache-2.0/MIT/ISC), ring (ISC-style), aes/cbc/hmac/sha1/sh
 listed there. Their copyright notices and licence texts are in the crates' sources
 in the Rust registry at build time.
 
+## MImport (iOS 9 arm64 music import tweak)
+
+- Source: https://github.com/julioverne/MImport
+- Author: julioverne
+- The Cydia package `com.julioverne.mimport` 0.0~beta40 (arm64 slice) is seeded
+  into the iOS 9 arm64 guest overlay by `apprt/ios/guest/mimport/`. It imports
+  songs from inside the Music app through StoreServices. The repository has no
+  explicit licence file; it is included here as the upstream author's binary.
+
+## Cydia Substrate (mobilesubstrate 0.9.6301)
+
+- Author: Jay Freeman (saurik) <saurik@saurik.com>
+- https://cydia.saurik.com/info/mobilesubstrate/
+- The framework dylibs from `mobilesubstrate` 0.9.6301 (arm64) are seeded into
+  the iOS 9 arm64 guest overlay so the MImport tweak can load. Cydia Substrate
+  is proprietary software by its author; it is not part of Purplish's GPL
+  licence. If the overlay already has a Cydia-installed Substrate, it is kept.
+
 ## Not included: Apple software
 
 Purplish contains no Apple code. It runs iOS system software (dyld, the dyld

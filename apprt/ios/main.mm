@@ -717,18 +717,69 @@ static void seed_fullscreen(const std::string& ov, bool on) {
     LOG("fullscreen: apps at %ux%u points%s", w / 2, h / 2, mode == 1 ? "" : " (when Adaptive)");
 }
 
+// iOS 9 arm64 music import: MImport (julioverne/MImport, iOS 6-14) is a Cydia tweak that imports songs from
+// inside the Music app through StoreServices, the path that works on a real iOS 9 device. It needs Cydia
+// Substrate, which the Cydia bootstrap Purplish installs (Legacy-iOS-Kit freeze) does not include, so seed
+// the substrate framework too. The kernel already injects /Library/MobileSubstrate/MobileSubstrate.dylib
+// into launchd's jobs on iOS 7-9 (kern/proc.cpp substrate_insert); Substrate then loads tweaks by their
+// filter plists. In this mode the arm64 helper only keeps the pid file the host queue waits for.
+static bool seed_mimport(const std::string& ov) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto copy_res = [&](NSString* name, const std::string& dst, mode_t mode) -> bool {
+        std::string src = guest_resource(name);
+        if (src.empty()) { LOG("mimport: resource %s missing", name.UTF8String); return false; }
+        fs::create_directories(fs::path(dst).parent_path(), ec);
+        if (!fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec)) {
+            LOG("mimport: cannot copy %s (%s)", dst.c_str(), ec.message().c_str());
+            return false;
+        }
+        chmod(dst.c_str(), mode);
+        return true;
+    };
+    bool ok = true;
+    const std::string dl = ov + "/Library/MobileSubstrate/DynamicLibraries";
+    ok &= copy_res(@"mimport-MImport", dl + "/MImport.dylib", 0644);
+    ok &= copy_res(@"mimport-MImport-plist", dl + "/MImport.plist", 0644);
+    ok &= copy_res(@"mimport-MImportKit", dl + "/MImportKit.dylib", 0644);
+    ok &= copy_res(@"mimport-MImportKit-plist", dl + "/MImportKit.plist", 0644);
+    ok &= copy_res(@"mimport-MImportSB", dl + "/MImportSB.dylib", 0644);
+    ok &= copy_res(@"mimport-MImportSB-plist", dl + "/MImportSB.plist", 0644);
+    const std::string ms = ov + "/Library/MobileSubstrate/MobileSubstrate.dylib";
+    struct stat st;
+    if (lstat(ms.c_str(), &st) != 0) {
+        const std::string fw = ov + "/Library/Frameworks/CydiaSubstrate.framework";
+        ok &= copy_res(@"mimport-substrate-CydiaSubstrate", fw + "/CydiaSubstrate", 0755);
+        ok &= copy_res(@"mimport-substrate-Info-plist", fw + "/Info.plist", 0644);
+        ok &= copy_res(@"mimport-substrate-Bootstrap", fw + "/Libraries/SubstrateBootstrap.dylib", 0755);
+        ok &= copy_res(@"mimport-substrate-Loader", fw + "/Libraries/SubstrateLoader.dylib", 0755);
+        ok &= copy_res(@"mimport-substrate-Launcher", fw + "/Libraries/SubstrateLauncher.dylib", 0755);
+        auto link = [&](const std::string& path, const std::string& target) {
+            fs::create_directories(fs::path(path).parent_path(), ec);
+            unlink(path.c_str());
+            if (symlink(target.c_str(), path.c_str()) != 0) {
+                LOG("mimport: symlink %s failed: %s", path.c_str(), strerror(errno));
+                ok = false;
+            }
+        };
+        link(fw + "/Libraries/SubstrateInjection.dylib", "SubstrateBootstrap.dylib");
+        link(ms, "/Library/Frameworks/CydiaSubstrate.framework/Libraries/SubstrateInjection.dylib");
+        link(ov + "/usr/lib/libsubstrate.0.dylib", "/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate");
+        link(ov + "/usr/lib/libsubstrate.dylib", "libsubstrate.0.dylib");
+    } else {
+        LOG("mimport: Cydia Substrate already in the overlay; keeping it");
+    }
+    LOG("mimport: %s", ok ? "seeded" : "some files failed");
+    return ok;
+}
+
 // Music import helper for iOS 7-10: 32-bit guests use the armv7 appinstalld in music-only mode; 64-bit guests use
-// the native arm64 musicimportd. iOS 9 arm64 gets the AirTraffic/ATC helper, which imports through the guest's
-// own lockdownd/AFC/ATC services (the system Music importer writes the library). Only the syslogd wrapper starts it.
+// the native arm64 musicimportd. iOS 9 arm64 seeds MImport instead (see seed_mimport above) and runs the helper in
+// manual mode: it only keeps the pid file, the import happens from the Music app. Only the syslogd wrapper starts it.
 static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     const bool is64 = ipa_macho_arm64(pkg + "/rootfs/usr/sbin/syslogd");
-    bool atc = is64 && os_major() == "9";
-    std::string inst = guest_resource(is64 ? (atc ? @"musicimportd-atc-arm64" : @"musicimportd-arm64") : @"appinstalld");
-    if (atc && inst.empty()) {
-        LOG("music helper: ATC helper missing from this build; using the StoreServices helper");
-        atc = false;
-        inst = guest_resource(@"musicimportd-arm64");
-    }
+    const bool mimport = is64 && os_major() == "9";
+    std::string inst = guest_resource(is64 ? @"musicimportd-arm64" : @"appinstalld");
     std::string wrap = guest_resource(is64 ? @"syslogd-wrap-arm64" : @"syslogd-wrap");
     if (inst.empty() || wrap.empty()) { LOG("no music import helper in this build"); return false; }
     const std::string helperPath = is64 ? "/usr/local/bin/musicimportd" : "/usr/local/bin/appinstalld";
@@ -768,11 +819,17 @@ static bool seed_music_helper(const std::string& pkg, const std::string& ov) {
     unlink((m + "/music-import-done").c_str());
     unlink((m + "/music-import-error").c_str());
     if (FILE* f = fopen((m + "/music-only").c_str(), "w")) fclose(f);
+    if (mimport) {
+        seed_mimport(ov);
+        if (FILE* f = fopen((m + "/music-manual").c_str(), "w")) fclose(f);
+    } else {
+        unlink((m + "/music-manual").c_str());
+    }
     // One startup path only. Delete an older build's LaunchDaemon plist and the other architecture's helper so
     // neither can start a second instance (which used to import the same song twice).
     unlink((ov + "/System/Library/LaunchDaemons/com.purplish.music.plist").c_str());
     unlink((ov + (is64 ? "/usr/local/bin/appinstalld" : "/usr/local/bin/musicimportd")).c_str());
-    LOG("music helper: %s", is64 ? (atc ? "arm64 AirTraffic/ATC musicimportd" : "arm64 musicimportd") : "armv7 appinstalld");
+    LOG("music helper: %s", is64 ? (mimport ? "arm64 musicimportd + MImport tweak (iOS 9)" : "arm64 musicimportd") : "armv7 appinstalld");
     return true;
 }
 

@@ -100,6 +100,39 @@ if(LDID)
 else()
     message(WARNING "ldid not found (brew install ldid): the app is built without IPA installs")
 endif()
+# iOS 9 arm64 music import: MImport (julioverne/MImport, iOS 6-14) runs inside the Music app and imports
+# through StoreServices; it needs Cydia Substrate, which the Cydia bootstrap Purplish installs does not
+# include. Seed both into the overlay (main.mm seed_mimport). Wrapped as *.guest like the other guest
+# binaries so sideload re-signers do not choke on the 32-bit slices in these fat Mach-O files.
+set(MIMPORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/guest/mimport")
+set(MIMPORT_OUT
+    "${GUEST_OUT}/mimport-MImport.guest" "${GUEST_OUT}/mimport-MImport-plist.guest"
+    "${GUEST_OUT}/mimport-MImportKit.guest" "${GUEST_OUT}/mimport-MImportKit-plist.guest"
+    "${GUEST_OUT}/mimport-MImportSB.guest" "${GUEST_OUT}/mimport-MImportSB-plist.guest"
+    "${GUEST_OUT}/mimport-substrate-CydiaSubstrate.guest" "${GUEST_OUT}/mimport-substrate-Info-plist.guest"
+    "${GUEST_OUT}/mimport-substrate-Bootstrap.guest" "${GUEST_OUT}/mimport-substrate-Loader.guest"
+    "${GUEST_OUT}/mimport-substrate-Launcher.guest")
+add_custom_command(OUTPUT ${MIMPORT_OUT}
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImport.dylib" "${GUEST_OUT}/mimport-MImport.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImport.plist" "${GUEST_OUT}/mimport-MImport-plist.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImportKit.dylib" "${GUEST_OUT}/mimport-MImportKit.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImportKit.plist" "${GUEST_OUT}/mimport-MImportKit-plist.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImportSB.dylib" "${GUEST_OUT}/mimport-MImportSB.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/MImportSB.plist" "${GUEST_OUT}/mimport-MImportSB-plist.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/substrate/CydiaSubstrate" "${GUEST_OUT}/mimport-substrate-CydiaSubstrate.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/substrate/Info.plist" "${GUEST_OUT}/mimport-substrate-Info-plist.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/substrate/SubstrateBootstrap.dylib" "${GUEST_OUT}/mimport-substrate-Bootstrap.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/substrate/SubstrateLoader.dylib" "${GUEST_OUT}/mimport-substrate-Loader.guest"
+    COMMAND "${GUEST_DIR}/wrap.sh" "${MIMPORT_DIR}/substrate/SubstrateLauncher.dylib" "${GUEST_OUT}/mimport-substrate-Launcher.guest"
+    DEPENDS "${GUEST_DIR}/wrap.sh"
+        "${MIMPORT_DIR}/MImport.dylib" "${MIMPORT_DIR}/MImport.plist"
+        "${MIMPORT_DIR}/MImportKit.dylib" "${MIMPORT_DIR}/MImportKit.plist"
+        "${MIMPORT_DIR}/MImportSB.dylib" "${MIMPORT_DIR}/MImportSB.plist"
+        "${MIMPORT_DIR}/substrate/CydiaSubstrate" "${MIMPORT_DIR}/substrate/Info.plist"
+        "${MIMPORT_DIR}/substrate/SubstrateBootstrap.dylib" "${MIMPORT_DIR}/substrate/SubstrateLoader.dylib"
+        "${MIMPORT_DIR}/substrate/SubstrateLauncher.dylib"
+    COMMENT "Wrap MImport and Cydia Substrate guest resources")
+list(APPEND PKG_RESOURCES ${MIMPORT_OUT})
 # App icon: Assets.xcassets (AppIcon, one 1024 PNG; actool makes the sizes). Source: art/make-icon.swift.
 set(APP_ASSETS "${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets")
 add_executable(Purplish MACOSX_BUNDLE main.mm "${ROOTFS_TOOL}" ../shared/ipa_server.cpp ../shared/store_server.cpp Bridge.swift BuiltInJIT.swift ../shared/GuestFiles.swift ../shared/MusicImport.swift ${UI_SOURCES} ${UI_BOOT_IMAGE} ${UI_PHONE_MODEL}

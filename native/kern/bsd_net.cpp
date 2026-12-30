@@ -230,7 +230,9 @@ Ret sys_bind(Kernel& k, const uint32_t* a) {
             fprintf(stderr, "[net] %d bind: port %u in use on the host; %s\n", k.task().pid, want, r == 0 ? "bound to a free port" : strerror(errno));
         }
     }
-    if (r == 0 && k.task().euid == 0) remember_guest_listen(want_port, s);
+    // Root services (lockdownd, ...) and SpringBoard's MImport web server (port 6729, used by the Music
+    // app's import browser over loopback) are reached by guest connects to the port they asked for.
+    if (r == 0 && (k.task().euid == 0 || k.task().exe.find("SpringBoard") != std::string::npos)) remember_guest_listen(want_port, s);
     if (k.trace || r < 0) fprintf(stderr, "[net] %d bind -> %d %s\n", k.task().pid, r, r < 0 ? strerror(errno) : "");
     return r < 0 ? Ret::fail(errno) : Ret::ok(0);
 }

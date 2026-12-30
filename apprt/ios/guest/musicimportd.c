@@ -282,6 +282,13 @@ int main(void) {
     mkdir(DIRP, 0755); mkdir(DIRP "/music-inbox", 0777); mkdir(DIRP "/music-work", 0755);
     // One helper per boot (the syslogd wrapper starts it).
     if (!claim_pid(DIRP "/musicimportd.pid")) return 0;
+    // iOS 9 arm64: MImport (a tweak inside the Music app) does the import; this helper only keeps the pid
+    // file the host's music queue waits for and reports where to import. Do not run the StoreServices poll
+    // or the old coordinator here: that path crashes iOS 9's Music/itunesstored.
+    if (exists(DIRP "/music-manual")) {
+        put_music_status("ready", "", "Open Music, tap the import button (top right) and choose the song in music-inbox");
+        for (;;) usleep(1000000);
+    }
     void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
     mkstr = cf ? dlsym(cf, "CFStringCreateWithCString") : 0;
     music_coord_init();
